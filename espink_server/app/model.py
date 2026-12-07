@@ -773,6 +773,62 @@ def _bedtime(raw: dict, b: dict, now: datetime) -> dict:
     return out
 
 
+RICH_MAX_CHARS, RICH_MAX_LINES = 4000, 80
+_RICH_RUN = re.compile(r"\*\*(.+?)\*\*|__(.+?)__|\*([^*\s][^*]*?)\*|(?<!\w)_([^_\s][^_]*?)_(?!\w)")
+
+
+def parse_markdown(text: str) -> list[dict]:
+    """Jednoduchý Markdown (jako karta Markdown v HA) na řádky pro šablonu:
+    {"kind": "h" | "p" | "small", "gap": prázdný řádek před, "runs": [{"t", "b", "i"}]}.
+    Každý řádek zůstane řádkem; HTML značky se zahodí, <small> zmenší řádek."""
+    out, gap, small = [], False, False
+    for line in text[:RICH_MAX_CHARS].replace("\r", "").split("\n"):
+        opens = "<small>" in line.lower()
+        closes = "</small>" in line.lower()
+        line_small = small or opens
+        small = (small or opens) and not closes
+        line = re.sub(r"<[^>]*>", "", line).strip()
+        if not line:
+            gap = bool(out)
+            continue
+        kind = "small" if line_small else "p"
+        if m := re.match(r"#{1,6}\s+", line):
+            kind, line = "h", line[m.end():]
+        elif re.match(r"[-*+]\s+", line):
+            line = "• " + line[2:].lstrip()
+        runs, pos = [], 0
+        for m in _RICH_RUN.finditer(line):
+            if m.start() > pos:
+                runs.append({"t": line[pos:m.start()], "b": False, "i": False})
+            bold = m.group(1) or m.group(2)
+            runs.append({"t": bold or m.group(3) or m.group(4), "b": bool(bold), "i": not bold})
+            pos = m.end()
+        if pos < len(line):
+            runs.append({"t": line[pos:], "b": False, "i": False})
+        out.append({"kind": kind, "gap": gap, "runs": runs})
+        gap = False
+        if len(out) >= RICH_MAX_LINES:
+            break
+    return out
+
+
+def _rich_text(raw: dict, b: dict) -> dict:
+    """Text z entity (atribut, nebo stav) jako Markdown; velikost písma vybere šablona."""
+    st = raw["states"].get(b["entity"]) if b["entity"] else None
+    out = {"lines": [], "max_size": b["max_size"], "error": None}
+    if not b["entity"]:
+        out["error"] = "Není vybrána entita"
+    elif not st or st.get("state") in ("unavailable", "unknown"):
+        out["error"] = "Text není k dispozici"
+    else:
+        value = (st.get("attributes") or {}).get(b["attribute"]) if b["attribute"] else st.get("state")
+        if value in (None, ""):
+            out["error"] = f"Entita nemá atribut {b['attribute']}" if b["attribute"] and value is None else "Prázdný text"
+        else:
+            out["lines"] = parse_markdown(str(value))
+    return out
+
+
 def _text(b: dict) -> dict:
     lines = b["text"].split("\n")[:30]
     return {"lines": lines, "size": b["size"], "align": b["align"], "bold": b["bold"], "red": b["red"]}
@@ -978,6 +1034,8 @@ def _build(raw: dict, layout: dict, device: dict, now: datetime, worst: bool = F
             vb.update(_template(raw, b, now))
         elif t == "value":
             vb.update(_value(raw, b))
+        elif t == "rich_text":
+            vb.update(_rich_text(raw, b))
         elif t == "menu":
             vb.update(_menu(raw, b, now))
         elif t == "bedtime":

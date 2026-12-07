@@ -154,6 +154,7 @@ function render(D) {
     const rows = [["Rozvržení", L[p.layout] || "–"], ["Poslední kontakt", d.last_seen ? rel(d.last_seen) : "zatím se neozvala"], ["Další probuzení", rel(p.next_wake, true)],
       ["Poslední překreslení", s.last_redraw ? rel(s.last_redraw) : "–"],
       ["Dnes", s.wakes_today ? `${s.wakes_today}× probuzení: ${s.redraws_today}× překreslení, ${s.unchanged_today}× beze změny` : "zatím se neprobudila"],
+      ...(p.button_layout ? [["Po dotyku", `${L[p.button_layout] || "–"} na ${p.button_seconds} s · dnes ${s.touches_today || 0}× ze serveru`]] : []),
       ["Proč se dnes překreslila", Object.entries(s.redraw_reasons || {}).map(([k, n]) => `${k} ${n}×`).join(", ") || "–"],
       ["Naposledy kvůli", s.last_redraw_reason || "–"],
       ["Rozvrh teď", every(p.interval_now) + (p.schedule.length ? "" : " · výchozí rozvrh")],

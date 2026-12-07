@@ -52,6 +52,16 @@ def raw(needs: dict, now: datetime) -> dict:
     }
     states["sensor.vecernicek"] = {"state": "Ludvík a Eda", "attributes": {
         "serial": "Krysáci", "datum": today.isoformat(), "cas": "18:45"}}
+    # blok Text z entity (šablonový senzor s Markdownem v atributu, viz HA/denni-prehled-template.yaml)
+    states["sensor.denni_prehled"] = {"state": now.strftime("%H:%M"), "attributes": {"souhrn": (
+        "## Dobrý den, Martine a Terezo 👋\n\nVenku je **-3,9 °C** a 91 % vlhkost, ČHMÚ hlásí *oblačno*.\n\n"
+        "🟠 **Výstraha ČHMÚ: Náledí** (do 9. 12. 00:00) – Kluzké komunikace.\n\n"
+        "📅 Dnes: **Dana - vaječňák**, zítra: **08:00 Vánoční procházka**. Svátek má Ambrož.\n\n"
+        "🏠 Uvnitř: obývák **22,6 °C** (1577 ppm CO₂), ložnice **23,1 °C** (1511 ppm CO₂).\n"
+        "💨 Vzduch je vydýchaný – vyvětrej obývák a ložnici.\n\n"
+        "✅ Žádný spotřebič neběží.\n⚡ Nízký tarif ještě 01:06.\n\n"
+        "🚌 Do Prahy: **14:54** (za 51 min) · na Kamenici: **14:17** (za 15 min)\n\n"
+        "<small>🌅 Slunce vyjde v 07:42, zapadne v 16:04.</small>")}}
     states["sensor.jidelnicek_skolka"] = {"state": "Aktuální", "attributes": {
         "obdobi_od": monday.isoformat(), "je_aktualni": True, **menu}}
     for cal, icon in [("calendar.rodina", "mdi:home-heart"), ("calendar.skolka", "mdi:school"),

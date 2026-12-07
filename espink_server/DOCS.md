@@ -41,6 +41,17 @@ kolik řádků se vejde). Náhled vykresluje server stejně jako pro desku.
   ČHMÚ Meteogram). Platná výstraha, nebo výstraha začínající do 24 h, se ukáže červeně
   s ikonou v řádku upozornění, např. „Silný vítr · Bouřky, do zítra 6:00“, a má
   přednost před červenými kalendáři.
+- **Text z entity** vykreslí delší text z atributu entity (např. šablonového senzoru;
+  stav entity má v HA nejvýš 255 znaků) jako jednoduchý Markdown jako karta v HA:
+  `## nadpis`, `**tučně**`, `*zvýrazněně*`, `<small>…</small>`, odrážky a emoji. Každý
+  řádek zůstane řádkem, prázdný řádek dělá mezeru; písmo se od zvolené největší velikosti
+  zmenšuje, dokud se celý text nevejde do bloku.
+- **Po dotyku** (u panelu): deska s dotykovým tlačítkem (firmware s tlačítkem) po dotyku
+  ukáže zvolené rozvržení, např. jen s blokem Text z entity. Po zvolené době (výchozí 60 s)
+  nebo dalším dotyku se vrátí k hlavnímu obrázku z vlastní paměti bez Wi-Fi a další
+  probuzení zůstane podle rozvrhu. Obrazovku po dotyku mladší 5 min ukáže znovu z paměti.
+  Obrazovka po dotyku se sestaví vždy čerstvá a nemění hlavní obsah ani statistiky
+  překreslení; počet doteků je na Stavu.
 - **Vícedenní události** (celodenní na 3 a více dní, např. prázdniny) v Událostech:
   volba v nastavení bloku – *jednou, s koncem* (výchozí: „Dnes · do pá · Prázdniny“,
   konec za víc než týden datem za názvem), *v řádku Probíhá nahoře* (probíhající

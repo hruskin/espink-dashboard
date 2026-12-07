@@ -510,6 +510,10 @@ class Server:
                 "mac": mac,
                 "ip": request.remote,  # skutečná adresa spojení, ne hodnota z JSONu
                 "fw": short_text(body.get("fwVersion")),
+                # firmware s OTA: ID sestavení a prostředí PlatformIO (které binárky z manifestu)
+                "zo_build": short_text(body.get("zoBuild")) if isinstance(body.get("zoBuild"), str) else None,
+                "ota_env": body.get("otaEnv") if isinstance(body.get("otaEnv"), str)
+                and firmware_mod.OTA_ENV_RE.match(body["otaEnv"]) else None,
                 # deska posílá délku překreslení jen po probuzení, které následuje po překreslení
                 # (potvrzení pro count) – jinak ponechat poslední známou hodnotu
                 # (≈45 000 ms = vypršel limit ovladače panelu)
@@ -558,7 +562,57 @@ class Server:
             "Content-Type": "image/png" if self.opts["image_format"] == "png" else "application/octet-stream",
             "Connection": "close",
         }
+        if check == "1" and (ota := self.ota_offer(t, now)):
+            headers["OtaUpdate"] = ota
         return web.Response(body=t.payload, headers=headers)
+
+    def ota_offer(self, t: Target, now: datetime) -> str | None:
+        """Hlavička OtaUpdate („size sha256 sig“) pro naplánovanou aktualizaci firmwaru. Jen při dost nabité
+        baterii (nebo na USB) a nejvýš jednou za OTA_RETRY – slabá Wi-Fi by opakovaným stahováním baterii vybila."""
+        s, d = self.stats.get(t.cfg["mac"]), t.device
+        if not s or not s.get("ota_pending"):
+            return None
+        m = firmware_mod.ota_manifest().get(d.get("ota_env") or "")
+        if not m:
+            return None
+        if d.get("zo_build") == m["build"]:
+            s["ota_pending"], s["ota_done"] = False, now.isoformat(timespec="seconds")
+            print(f"[ota] {t.cfg['name']}: firmware aktualizován na build {m['build']}")
+        else:
+            try:
+                tried = (now - datetime.fromisoformat(s["ota_tried"])).total_seconds() if s.get("ota_tried") else None
+            except ValueError:
+                tried = None
+            if (d.get("voltage") or 0) < OTA_MIN_VOLTS or (tried is not None and 0 <= tried < OTA_RETRY):
+                return None   # na USB (nad battery.USB_VOLTS) je napětí vždy nad limitem
+            s["ota_tried"] = now.isoformat(timespec="seconds")
+            print(f"[ota] {t.cfg['name']}: nabídnuta aktualizace {d.get('zo_build') or '?'} -> {m['build']} ({m['size']} B)")
+        try:
+            panels_mod.save_stats(self.stats)
+        except OSError as e:
+            print(f"[stats] nelze uložit: {e}")
+        return None if not s["ota_pending"] else f"{m['size']} {m['sha256']} {m['sig']}"
+
+    async def handle_ota(self, request: web.Request) -> web.Response:
+        """GET /ota/<env>: binárka pro aktualizaci vzduchem – jen s klíčem povolené desky (X-API-Key).
+        Chybné klíče se počítají do blokace IP stejně jako u /index.php."""
+        ip, api_key = request.remote, panels_mod.clean_key(request.headers.get("X-API-Key"))
+        allowed = self.opts.get("allowed_devices") or []
+        async with self.auth_lock:
+            if self.blocked(ip):
+                return web.Response(status=403)
+            mac = next((m for m, k in self.security["keys"].items() if api_key and k == api_key and m in allowed), None)
+            if not mac:
+                self.fail(ip)
+                print(f"[ota] odmítnuto stažení {request.match_info['env']} z {ip}")
+                return web.Response(status=403)
+        data = await asyncio.to_thread(firmware_mod.ota_image, request.match_info["env"])
+        if data is None:
+            return web.Response(status=404)
+        name = self.targets[mac].cfg["name"] if mac in self.targets else mac
+        print(f"[ota] {name} ({ip}) stahuje {request.match_info['env']}.bin ({len(data)} B)")
+        return web.Response(body=data, content_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store", "Connection": "close"})
 
     async def secondary_image(self, t: Target, now: datetime) -> bytes | None:
         """Obrazovka po dotyku: vždy čerstvá (deska čeká vzhůru), bez hystereze a mimo hlavní obsah –
@@ -784,7 +838,7 @@ class Server:
     # ── UI (jen přes Ingress) ────────────────────────────────────────────
     @web.middleware
     async def ingress_only(self, request: web.Request, handler):
-        if request.path != "/index.php":
+        if request.path != "/index.php" and not request.path.startswith("/ota/"):   # desky
             if DEV:  # lokální vývoj: jen localhost (ochrana proti DNS rebindingu z prohlížeče)
                 if (request.host or "").rsplit(":", 1)[0] not in ("localhost", "127.0.0.1", "[::1]"):
                     raise web.HTTPForbidden(text="DEV server: jen přes localhost")
@@ -974,6 +1028,7 @@ class Server:
     # ── panely (editor) ──────────────────────────────────────────────────
     def panels_json(self) -> dict:
         allowed = set(self.opts.get("allowed_devices") or [])
+        manifest = firmware_mod.ota_manifest()
         out = []
         for p in self.panels:
             t = self.targets.get(p["mac"])
@@ -988,6 +1043,7 @@ class Server:
                         "rotate_used": self.rotate_for(t) if t else None, "stats": self.stats_for(p["mac"]),
                         "problems": self.problems(t, now) if t else [],
                         "saver": bool((self.battery.get(p["mac"]) or {}).get("saver")),
+                        "ota": self.ota_state(p["mac"], d, manifest),
                         "device": {**d, "battery": model.battery_percent(d.get("voltage"))} if d else {}})
         known = {p["mac"] for p in self.panels}
         # povolené MAC bez panelu (zapsané ručně v Konfiguraci add-onu) – panel vznikne, až se deska ozve
@@ -1000,6 +1056,40 @@ class Server:
                 "layouts": self.layout_list(), "default_schedule": self.opts["schedule"], "mqtt": bool(self.mqtt),
                 "default_rotate": self.opts["rotate"], "image_format": self.opts["image_format"],
                 "allowed_devices": sorted(allowed), "content_ts": self.ts_key()}
+
+    def ota_state(self, mac: str, d: dict, manifest: dict) -> dict:
+        """Firmware desky a aktualizace vzduchem pro UI: available = build v manifestu pro prostředí desky."""
+        s = self.stats.get(mac) or {}
+        m = manifest.get(d.get("ota_env") or "")
+        return {"build": d.get("zo_build"), "env": d.get("ota_env"), "available": m["build"] if m else None,
+                "pending": bool(s.get("ota_pending")), "tried": s.get("ota_tried"), "done": s.get("ota_done")}
+
+    async def handle_panel_ota(self, request: web.Request) -> web.Response:
+        """Naplánovat (nebo zrušit) aktualizaci firmwaru desky – proběhne při jejím příštím probuzení."""
+        data = await self.read_json(request)
+        mac = options.normalize_mac(data.get("mac"))
+        if not any(p["mac"] == mac for p in self.panels) or mac not in self.targets:
+            raise bad_request("panel neexistuje")
+        s = self.stats.setdefault(mac, {})
+        if data.get("cancel") is True:
+            s["ota_pending"] = False
+            print(f"[ota] {self.targets[mac].cfg['name']}: aktualizace zrušena")
+        else:
+            d = self.targets[mac].device
+            if not d.get("zo_build") or not d.get("ota_env"):
+                raise bad_request("deska nehlásí sestavení – aktualizace vzduchem vyžaduje jednou nahrát firmware s OTA přes USB")
+            m = firmware_mod.ota_manifest().get(d["ota_env"])
+            if not m:
+                raise bad_request(f"pro desku ({d['ota_env']}) není v add-onu firmware k aktualizaci")
+            if m["build"] == d["zo_build"]:
+                raise bad_request("deska už má aktuální firmware")
+            s.update(ota_pending=True, ota_tried=None)
+            print(f"[ota] {self.targets[mac].cfg['name']}: naplánována aktualizace {d['zo_build']} -> {m['build']}")
+        try:
+            panels_mod.save_stats(self.stats)
+        except OSError as e:
+            return web.json_response({"error": f"nelze uložit: {e}"}, status=500)
+        return web.json_response(self.panels_json())
 
     async def handle_panels(self, request: web.Request) -> web.Response:
         return web.json_response(self.panels_json(), headers={"Cache-Control": "no-store"})
@@ -1144,6 +1234,8 @@ SECONDARY_KEEP = 120                     # s – jak dlouho se obrazovka po doty
 SCREEN_MAX_AGE = 300                     # s – obrazovku po dotyku smí deska ukázat z paměti, je-li mladší
 DEVICE_WAIT = 8                          # s – nejdéle čeká deska na přepočet obsahu
 NIGHT_SLEEP = 3 * 3600                   # spánek aspoň 3 h = noc: obraz z rozvržení Na noc
+OTA_MIN_VOLTS = 3.7                      # V – aktualizace firmwaru vzduchem jen s dost nabitou baterií
+OTA_RETRY = 30 * 60                      # s – nejvýš jedna nabídka aktualizace za tu dobu na panel
 FAIL_WINDOW, FAIL_MAX_MAC, FAIL_MAX_IP = 900, 5, 20   # chybné pokusy za 15 min → dočasné odmítání
 
 
@@ -1210,6 +1302,8 @@ async def main() -> None:
             web.post("/panels/save", srv.handle_panel_save),
             web.post("/panels/approve", srv.handle_panel_approve),
             web.post("/panels/delete", srv.handle_panel_delete),
+            web.post("/panels/ota", srv.handle_panel_ota),
+            web.get(r"/ota/{env:[a-z0-9_]{1,64}}", srv.handle_ota),   # deska (port pro desky jako /index.php)
             web.get("/install", inst.page),
             web.get("/firmware/info.json", inst.info),
             web.post("/firmware/settings", inst.save),

@@ -143,3 +143,43 @@ def manifest(version: str) -> dict:
         "builds": [{"chipFamily": CHIPS[c][0], "parts": [{"path": f"{c}/{name}", "offset": off} for name, off in CHIPS[c][1]]}
                    for c in chips()],
     }
+
+
+# ── Aktualizace vzduchem (OTA) ──
+# Build skript uloží do ota/ binárky <prostředí PlatformIO>.bin a manifest ota.json
+# {env: {build, size, sha256, sig}} – sig je DER podpis ECDSA P-256 SHA-256 binárky.
+# Deska ho ověří veřejným klíčem ve firmwaru; server binárku jen předává.
+OTA_DIR = Path(os.environ.get("OTA_DIR") or DIR / "ota")
+OTA_ENV_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_HEX = re.compile(r"^[0-9a-f]+$")
+
+
+def ota_manifest() -> dict:
+    """Platné položky manifestu; bez manifestu (nebo vadný) = OTA není k dispozici."""
+    try:
+        data = json.loads((OTA_DIR / "ota.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for env, m in (data.items() if isinstance(data, dict) else []):
+        if not (isinstance(env, str) and OTA_ENV_RE.match(env) and isinstance(m, dict)):
+            continue
+        build, size = m.get("build"), m.get("size")
+        sha, sig = str(m.get("sha256") or "").lower(), str(m.get("sig") or "").lower()
+        if (isinstance(build, str) and 0 < len(build) <= 40 and build.isprintable()
+                and isinstance(size, int) and not isinstance(size, bool) and size > 0
+                and len(sha) == 64 and _HEX.match(sha) and 16 <= len(sig) <= 200 and len(sig) % 2 == 0 and _HEX.match(sig)):
+            out[env] = {"build": build, "size": size, "sha256": sha, "sig": sig}
+    return out
+
+
+def ota_image(env: str) -> bytes | None:
+    """Binárka pro prostředí z manifestu – jen když sedí velikost (rozepsaný build ne)."""
+    m = ota_manifest().get(env) if OTA_ENV_RE.match(env or "") else None
+    if not m:
+        return None
+    try:
+        data = (OTA_DIR / f"{env}.bin").read_bytes()
+    except OSError:
+        return None
+    return data if len(data) == m["size"] else None

@@ -569,8 +569,39 @@ function panelCard(p) {
         : "Pod tímto názvem add-on zapisuje stav baterie do Home Assistantu. Nech prázdné, pokud ho nepotřebuješ." })),
       el("div", { className: "f" }, el("span", { textContent: "Rozvrh probouzení" }), sched.el,
         el("div", { className: "help", textContent: "Deska se jen zeptá na nový obsah; překresluje se, jen když se změnil. Méně probuzení = delší výdrž baterie." })),
+      firmwareRow(p),
       el("div", { className: "foot" }, save, discard, el("span", { className: "unsaved", textContent: "Neuložené změny" }), el("span", { className: "sp" }), del))));
   return card;
+}
+
+// firmware desky a aktualizace vzduchem (podepsaná, spouští se ručně, proběhne při příštím probuzení)
+function firmwareRow(p) {
+  const d = p.device || {}, o = p.ota || {};
+  if (!d.last_seen) return null;
+  const text = [d.fw && "verze " + d.fw, o.build ? "build " + o.build : null].filter(Boolean).join(" · ") || "–";
+  const row = el("div", { className: "withbtn" }, el("span", { textContent: text }));
+  const act = (label, body, done) => {
+    const b = el("button", { className: "txtbtn", type: "button" }, ...[label].flat());
+    b.onclick = async () => {
+      b.disabled = true;
+      try { DATA = await post("panels/ota", { mac: p.mac, ...body }); lastJson = ""; render(); toast(done); }
+      catch (e) { b.disabled = false; toast("Nelze: " + e.message); }
+    };
+    return b;
+  };
+  let help = "";
+  if (!o.build) help = "Deska nehlásí sestavení – aktualizace vzduchem vyžaduje jednou nahrát firmware s OTA přes USB (Instalace).";
+  else if (o.pending) {
+    row.append(act("Zrušit aktualizaci", { cancel: true }, "Aktualizace zrušena."));
+    help = `Aktualizace na build ${o.available || "?"} naplánována – proběhne při příštím probuzení, je-li baterie nad 3,7 V`
+      + (o.tried ? ` (naposledy nabídnuta ${new Date(o.tried).toLocaleString("cs-CZ", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })}).` : ".");
+  } else if (o.available && o.available !== o.build) {
+    row.append(act([icon("download"), "Aktualizovat firmware"], {},
+      "Aktualizace naplánována – proběhne při příštím probuzení, je-li baterie nad 3,7 V."));
+    help = `K dispozici je build ${o.available}.`;
+  } else if (o.available) help = "Firmware je aktuální.";
+  // div, ne label (field) – klik kamkoli do labelu by stiskl tlačítko
+  return el("div", { className: "f" }, el("span", { textContent: "Firmware" }), row, help ? el("div", { className: "help", textContent: help }) : null);
 }
 
 // nepovolená deska: povolit přímo z karty (klíč desky se vezme z jejího posledního pokusu o spojení)

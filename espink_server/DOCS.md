@@ -111,6 +111,14 @@ do firmwaru vloží při stažení. Podporované desky: ESPink v3.6 (ESP32-S3) a
 (ESP32). Panel HA (iframe) přístup k USB nepovoluje – otevřete stránku v samostatném
 okně přes HTTPS.
 
+**Aktualizace vzduchem (OTA).** Novější firmware jde do desky poslat bez USB: v kartě
+panelu (*Panely*) se u řádku *Firmware* objeví tlačítko *Aktualizovat firmware*, když
+add-on obsahuje jiné sestavení pro typ desky. Aktualizace se spouští jen ručně
+a proběhne při příštím probuzení desky, je-li baterie nad 3,7 V (nebo je deska na USB);
+deska firmware stáhne jen s vlastním klíčem a před nahráním ověří jeho podpis, nepodepsaný
+nebo poškozený obraz odmítne. Nepovedený pokus se opakuje nejdřív za 30 minut. Desky se
+starším firmwarem (nehlásí sestavení) je potřeba jednou nahrát firmware s OTA přes USB.
+
 ### Stav
 
 Přehled panelů: poslední kontakt, další probuzení, **poslední překreslení**, kolikrát

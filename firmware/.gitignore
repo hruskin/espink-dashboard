@@ -1,3 +1,4 @@
 zivyobraz-fw/
 config.local.env
 .venv/
+ota-key.pem

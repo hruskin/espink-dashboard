@@ -3,7 +3,10 @@
 #  1. naklonuje / aktualizuje upstream zivyobraz-fw na připnutý commit
 #  2. aplikuje patche z ./patches (host/port serveru, vypnutá OTA na pokyn
 #     serveru, vlastní heslo konfiguračního AP, delší limit překreslení,
-#     bez lehkého spánku při překreslení, konfigurace přepsatelná instalátorem)
+#     bez lehkého spánku při překreslení, konfigurace přepsatelná instalátorem,
+#     dotykové tlačítko, podepsaná OTA)
+#     + vygeneruje src/ota_pubkey.h z ota-key.pem (soukromý klíč pro podepisování OTA;
+#     chybí-li, vytvoří se – ZÁLOHOVAT) a ZO_BUILD (id kódu)
 #  3. přidá PlatformIO prostředí espink_v36_gdey075z08 s hodnotami z config.env
 #
 # Serial = UART0 (převodník CH343 na USB-C): logy i Improv (Wi-Fi z webového
@@ -52,6 +55,18 @@ if [[ -z "$ZO_HOST" || ! "$ZO_PORT" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# Klíč pro podepsanou OTA (patch 08): soukromý se necommituje, veřejný jde do firmwaru
+OTA_KEY="ota-key.pem"
+OTA_PUB="ota-key.pub.pem"
+if [[ ! -f "$OTA_KEY" ]]; then
+  (umask 077 && openssl ecparam -name prime256v1 -genkey -noout -out "$OTA_KEY")
+  chmod 600 "$OTA_KEY"
+  echo "!!! Vytvořen nový podpisový klíč OTA: $(pwd)/$OTA_KEY" >&2
+  echo "!!! ZÁLOHUJ ho mimo repo (je v .gitignore). Bez něj nepůjde podepsat další firmware" >&2
+  echo "!!! a všechny desky by se musely znovu nahrát přes USB." >&2
+fi
+openssl ec -in "$OTA_KEY" -pubout -out "$OTA_PUB" 2>/dev/null
+
 if [[ ! -d "$SRC_DIR/.git" ]]; then
   git clone --quiet "$UPSTREAM_URL" "$SRC_DIR"
 fi
@@ -65,6 +80,20 @@ for p in patches/*.patch; do
   git -C "$SRC_DIR" apply --whitespace=nowarn "../$p"
   echo "Patch: $p"
 done
+
+# Veřejný klíč pro ověření podpisu OTA ve firmwaru (src/signed_ota.cpp)
+{
+  echo "// Vygenerováno ../prepare.sh z ../ota-key.pub.pem – needitovat"
+  echo "#pragma once"
+  echo "static const char OTA_PUBKEY_PEM[] ="
+  sed 's/.*/    "&\\n"/' "$OTA_PUB"
+  echo "    ;"
+} > "$SRC_DIR/src/ota_pubkey.h"
+
+# ZO_BUILD = id kódu: stejný upstream, patche a klíč => stejné id (USB i OTA build, bez ohledu na IP)
+ZO_BUILD=$( { echo "$UPSTREAM_COMMIT"; cat patches/*.patch "$OTA_PUB"; } | sha256sum | cut -c1-12)
+echo "$ZO_BUILD" > "$SRC_DIR/.zo_build"
+echo "ZO_BUILD: $ZO_BUILD"
 
 cat >> "$SRC_DIR/platformio.ini" <<INI
 
@@ -85,6 +114,9 @@ build_flags =
     -D ZO_HOST=\\"${ZO_HOST}\\"
     -D ZO_PORT=${ZO_PORT}
     -D ZO_DISABLE_OTA
+    -D ZO_SIGNED_OTA
+    -D ZO_BUILD=\\"${ZO_BUILD}\\"
+    -D ZO_OTA_ENV=\\"${ENV_NAME}\\"
     -D ZO_NO_LIGHT_SLEEP_REFRESH
     -D ZO_AP_PASSWORD=\\"${ZO_AP_PASSWORD}\\"
     -D BOARD_HAS_PSRAM
@@ -106,6 +138,9 @@ build_flags =
     -D ZO_HOST=\\"${ZO_HOST}\\"
     -D ZO_PORT=${ZO_PORT}
     -D ZO_DISABLE_OTA
+    -D ZO_SIGNED_OTA
+    -D ZO_BUILD=\\"${ZO_BUILD}\\"
+    -D ZO_OTA_ENV=\\"${ENV_NAME_V2}\\"
     -D ZO_NO_LIGHT_SLEEP_REFRESH
     -D ZO_AP_PASSWORD=\\"${ZO_AP_PASSWORD}\\"
 lib_deps =
@@ -116,16 +151,22 @@ lib_ignore = \${common.lib_ignore}
 # LaskaKit ESPink 2.x + Good Display GDEY075T7 (7.5" 800x480, černobílý režim –
 # překreslení za pár sekund místo ~25 s u 3barevného GDEY075Z08). Add-on musí mít
 # u panelu nastavené Barvy displeje = černobílý (červená -> černá).
+# Dotykové tlačítko TTP223 (patch 07) na konektoru µŠup SPI: výstup GPIO13, napájení GPIO14.
 [env:${ENV_NAME_V2_T7}]
 board = esp32dev
 build_flags =
     -D BOARD_TYPE=ESPink_V2
     -D DISPLAY_TYPE=GDEY075T7BW
     -D COLOR_TYPE=BW
+    -D ZO_TOUCH_PIN=13
+    -D ZO_TOUCH_POWER_PIN=14
     -D USE_CLIENT_HTTP
     -D ZO_HOST=\\"${ZO_HOST}\\"
     -D ZO_PORT=${ZO_PORT}
     -D ZO_DISABLE_OTA
+    -D ZO_SIGNED_OTA
+    -D ZO_BUILD=\\"${ZO_BUILD}\\"
+    -D ZO_OTA_ENV=\\"${ENV_NAME_V2_T7}\\"
     -D ZO_NO_LIGHT_SLEEP_REFRESH
     -D ZO_AP_PASSWORD=\\"${ZO_AP_PASSWORD}\\"
 lib_deps =

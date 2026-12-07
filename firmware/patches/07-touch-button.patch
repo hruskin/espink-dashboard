@@ -1,0 +1,619 @@
+diff --git a/src/board.cpp b/src/board.cpp
+index 03911da..cda96a4 100644
+--- a/src/board.cpp
++++ b/src/board.cpp
+@@ -3,6 +3,7 @@
+ #include "display.h"
+ #include "logger.h"
+ #include "sensor.h"
++#include "touch.h"
+ #include "utils.h"
+ #include "wireless.h"
+ 
+@@ -106,6 +107,9 @@ void enterDeepSleepMode(uint64_t sleepDuration)
+   #if defined(EXT_BUTTON) && !defined(ESPink_V35)
+   esp_sleep_enable_ext1_wakeup(1ULL << EXT_BUTTON, ESP_EXT1_WAKEUP_ANY_LOW);
+   #endif
++  #ifdef ZO_TOUCH_PIN
++  Touch::prepareSleep();
++  #endif
+   delay(10);
+   esp_deep_sleep_start();
+ #endif
+diff --git a/src/display.cpp b/src/display.cpp
+index c4fe1f0..0f2cd8c 100644
+--- a/src/display.cpp
++++ b/src/display.cpp
+@@ -675,6 +675,10 @@ void initDirectStreaming(bool partialRefresh, uint16_t maxRowCount)
+ #endif
+ }
+ 
++static RowCaptureFn rowCapture = nullptr;
++
++void setRowCapture(RowCaptureFn fn) { rowCapture = fn; }
++
+ void writeRowsDirect(uint16_t yStart, uint16_t rowCount, const uint8_t *blackData, const uint8_t *colorData)
+ {
+   if (!blackData || rowCount == 0
+@@ -684,6 +688,9 @@ void writeRowsDirect(uint16_t yStart, uint16_t rowCount, const uint8_t *blackDat
+   )
+     return;
+ 
++  if (rowCapture)
++    rowCapture(yStart, rowCount, blackData, colorData);
++
+ #if defined(TYPE_BW)
+   // BW: Single buffer, 1bpp
+   display.epd2.writeImage(blackData, 0, yStart, DISPLAY_RESOLUTION_X, rowCount, false, false, false);
+diff --git a/src/display.h b/src/display.h
+index 9ecbd75..86f9f7d 100644
+--- a/src/display.h
++++ b/src/display.h
+@@ -264,6 +264,9 @@ void setBusyCallback(void (*callback)(const void *));
+ bool supportsDirectStreaming();
+ void initDirectStreaming(bool partialRefresh = false, uint16_t maxRowCount = 0);
+ void writeRowsDirect(uint16_t yStart, uint16_t rowCount, const uint8_t *blackData, const uint8_t *colorData);
++// Řádky jdoucí do displeje navíc předat funkci (ScreenStore – uložení obrázku do flash); nullptr = nic
++typedef void (*RowCaptureFn)(uint16_t yStart, uint16_t rowCount, const uint8_t *blackData, const uint8_t *colorData);
++void setRowCapture(RowCaptureFn fn);
+ void finishDirectStreaming();
+ void refreshDisplay();
+ 
+diff --git a/src/http_client.cpp b/src/http_client.cpp
+index 72c5259..d5b45c4 100644
+--- a/src/http_client.cpp
++++ b/src/http_client.cpp
+@@ -5,6 +5,7 @@
+ #include "display.h"
+ #include "logger.h"
+ #include "state_manager.h"
++#include "touch.h"
+ #include "wireless.h"
+ 
+ #include <HTTPUpdate.h>
+@@ -35,6 +36,9 @@ HttpClient::HttpClient()
+       m_partialRefresh(false),
+       m_otaRequired(false),
+       m_otaUrl(""),
++      m_screenSecondary(false),
++      m_screenSeconds(60),
++      m_screenMaxAge(300),
+       m_imageDataReady(false),
+       m_jsonPayload("")
+ {
+@@ -62,6 +66,11 @@ void HttpClient::buildJsonPayload()
+   system["cpuTemp"] = Board::getCPUTemperature();
+   system["resetReason"] = Board::getResetReasonString();
+   system["vccVoltage"] = Board::getBatteryVoltage();
++#ifdef ZO_TOUCH_PIN
++  // probuzení dotykem: server pošle obrazovku po dotyku
++  if (Touch::wantsSecondary())
++    system["wakeupReason"] = "button";
++#endif
+ 
+   // Network info
+   JsonObject network = m_jsonDoc["network"].to<JsonObject>();
+@@ -174,6 +183,13 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+   m_partialRefresh = false;
+   m_otaRequired = false;
+   m_otaUrl = "";
++  // jen u první odpovědi – druhý dotaz (stránkovaný režim) hlavičky nečte a nesmí je smazat
++  if (checkTimestampOnly)
++  {
++    m_screenSecondary = false;
++    m_screenSeconds = 60;
++    m_screenMaxAge = 300;
++  }
+ 
+   while (m_client.connected() || m_client.available())
+   {
+@@ -254,6 +270,26 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+         StateManager::setShowNoWifiError(showNoWifiError);
+         Logger::log<Logger::Topic::HEADER>("ShowNoWifiError: {}\n", showNoWifiError);
+       }
++
++      // Obrazovka po dotyku: jak dlouho ji ukázat a do jakého stáří ji brát z paměti
++      if (line.startsWith("ScreenSeconds"))
++      {
++        m_screenSeconds = constrain(line.substring(15).toInt(), 10L, 600L); // Skip "ScreenSeconds: "
++        Logger::log<Logger::Topic::HEADER>("ScreenSeconds: {}\n", m_screenSeconds);
++      }
++      if (line.startsWith("ScreenMaxAge"))
++      {
++        m_screenMaxAge = constrain(line.substring(14).toInt(), 0L, 3600L); // Skip "ScreenMaxAge: "
++        Logger::log<Logger::Topic::HEADER>("ScreenMaxAge: {}\n", m_screenMaxAge);
++      }
++      // "Screen: " i s mezerou – jinak by chytilo i ScreenSeconds/ScreenMaxAge
++      if (line.startsWith("Screen: "))
++      {
++        String screen = line.substring(8);
++        screen.trim();
++        m_screenSecondary = screen == "secondary";
++        Logger::log<Logger::Topic::HEADER>("Screen: {}\n", screen);
++      }
+     }
+ 
+     // Check for successful HTTP response (always check)
+@@ -297,6 +333,10 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+     // Always save sleep duration from server, even if no update is needed
+     StateManager::setSleepDuration(m_sleepDuration);
+ 
++    // obrazovka po dotyku se vykreslí vždy a Timestamp hlavního obsahu nepřepíše
++    if (m_screenSecondary)
++      return true;
++
+     if (foundTimestamp && (m_serverTimestamp == storedTimestamp))
+     {
+       Logger::log<Logger::Topic::HTTP>("No screen reload, still at current timestamp: {}\n", storedTimestamp);
+diff --git a/src/http_client.h b/src/http_client.h
+index 5e58c7a..2e4fdfe 100644
+--- a/src/http_client.h
++++ b/src/http_client.h
+@@ -62,6 +62,13 @@ public:
+ 
+   String getOTAUrl() const { return m_otaUrl; }
+ 
++  // Obrazovka po dotyku (patch 07): hlavička "Screen: secondary", doba zobrazení a max. stáří v paměti
++  bool isSecondaryScreen() const { return m_screenSecondary; }
++
++  uint16_t getScreenSeconds() const { return m_screenSeconds; }
++
++  uint16_t getScreenMaxAge() const { return m_screenMaxAge; }
++
+   // Perform OTA firmware update if requested by server
+   // Returns true if OTA was successful (device will restart), false on failure
+   bool performOTAUpdate();
+@@ -90,6 +97,9 @@ private:
+   bool m_partialRefresh;
+   bool m_otaRequired;
+   String m_otaUrl;
++  bool m_screenSecondary;
++  uint16_t m_screenSeconds;
++  uint16_t m_screenMaxAge;
+   bool m_imageDataReady;
+   String m_jsonPayload;
+   JsonDocument m_jsonDoc;
+diff --git a/src/main.cpp b/src/main.cpp
+index 1643219..ab78601 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -31,8 +31,10 @@
+ #include "image_handler.h"
+ #include "improv_handler.h"
+ #include "logger.h"
++#include "screen_store.h"
+ #include "state_manager.h"
+ #include "streaming_handler.h"
++#include "touch.h"
+ #include "wireless.h"
+ 
+ ///////////////////////////////////////////////
+@@ -286,7 +288,12 @@ void handleConnectedState()
+   bool useDirectStreaming = ImageHandler::isDirectStreamingAvailable();
+   bool keepConnectionOpen = useDirectStreaming || Display::getNumberOfPages() == 1;
+ 
+-  if (httpClient.checkForUpdate(true, keepConnectionOpen))
++  bool updateAvailable = httpClient.checkForUpdate(true, keepConnectionOpen);
++#ifdef ZO_TOUCH_PIN
++  Touch::noteRegularSleep(httpClient.getSleepDuration());
++#endif
++
++  if (updateAvailable)
+   {
+     // Re-evaluate direct streaming: rotation requires paged mode
+     // (displays require sequential row writes, can't handle rotation in streaming)
+@@ -312,7 +319,15 @@ void handleConnectedState()
+     }
+ 
+     Logger::log<Logger::Topic::IMAGE>("Update available, downloading...\n");
++#ifdef ZO_TOUCH_PIN
++    ScreenStore::beginCapture(httpClient.isSecondaryScreen() ? ScreenStore::SECONDARY : ScreenStore::MAIN);
++#endif
+     downloadAndDisplayImage(httpClient);
++#ifdef ZO_TOUCH_PIN
++    bool saved = ScreenStore::endCapture();
++    Touch::afterDraw(httpClient.isSecondaryScreen(), saved, httpClient.getSleepDuration(),
++                     httpClient.getScreenSeconds(), httpClient.getScreenMaxAge());
++#endif
+   }
+   else
+   {
+@@ -412,6 +427,11 @@ void setup()
+ 
+   handleButtonActions();
+ 
++#ifdef ZO_TOUCH_PIN
++  // probuzení dotykem bez Wi-Fi se vyřídí tady a deska rovnou usne
++  Touch::handleWake();
++#endif
++
+   Utils::initializeAPIKey();
+ 
+   initializeWiFi();
+diff --git a/src/screen_store.cpp b/src/screen_store.cpp
+new file mode 100644
+index 0000000..d7b7ad2
+--- /dev/null
++++ b/src/screen_store.cpp
+@@ -0,0 +1,167 @@
++#include "screen_store.h"
++
++#ifdef ZO_SCREEN_STORE
++
++  #include <LittleFS.h>
++
++  #include "logger.h"
++
++namespace ScreenStore
++{
++// soubory: černá rovina (.k), u 3barevného displeje navíc barevná (.c); zápis do .tmp, platný až po přejmenování
++static const char *const NAMES[] = {"/main", "/second"};
++static constexpr uint16_t CHUNK_ROWS = 24; // přehrávání po kouscích (24 řádků × 100 B na rovinu)
++
++static bool fsReady = false;
++static File fk, fc;
++static Slot capSlot = MAIN;
++static uint16_t nextRow = 0;
++static bool capOk = false;
++
++static bool mountFs()
++{
++  if (!fsReady)
++  {
++    // první spuštění: oddíl se naformátuje (trvá pár sekund, jen jednou)
++    fsReady = LittleFS.begin(true);
++    if (!fsReady)
++      Logger::log<Logger::Level::ERROR, Logger::Topic::IMAGE>("ScreenStore: LittleFS nejde připojit\n");
++  }
++  return fsReady;
++}
++
++static String path(Slot slot, char plane, bool tmp)
++{
++  String p = String(NAMES[slot]) + "." + plane;
++  return tmp ? p + ".tmp" : p;
++}
++
++static size_t rowBytes() { return (Display::getResolutionX() + 7) / 8; }
++
++static void onRows(uint16_t yStart, uint16_t rowCount, const uint8_t *black, const uint8_t *color)
++{
++  if (!capOk)
++    return;
++  size_t n = rowBytes() * rowCount;
++  // řádky musí jít popořadě od nuly – jinak by uložený obrázek neodpovídal displeji
++  if (yStart != nextRow || fk.write(black, n) != n)
++  {
++    capOk = false;
++    return;
++  }
++  #ifdef TYPE_3C
++  if (!color || fc.write(color, n) != n)
++  {
++    capOk = false;
++    return;
++  }
++  #endif
++  nextRow += rowCount;
++}
++
++void beginCapture(Slot slot)
++{
++  capOk = false;
++  if (!mountFs())
++    return;
++  capSlot = slot;
++  nextRow = 0;
++  fk = LittleFS.open(path(slot, 'k', true), "w");
++  capOk = (bool)fk;
++  #ifdef TYPE_3C
++  fc = LittleFS.open(path(slot, 'c', true), "w");
++  capOk = capOk && (bool)fc;
++  #endif
++  Display::setRowCapture(onRows);
++}
++
++bool endCapture()
++{
++  Display::setRowCapture(nullptr);
++  if (fk)
++    fk.close();
++  if (fc)
++    fc.close();
++  if (!fsReady)
++    return false;
++  bool ok = capOk && nextRow == Display::getResolutionY();
++  capOk = false;
++  const char planes[] = {'k', 'c'};
++  for (char plane : planes)
++  {
++  #ifndef TYPE_3C
++    if (plane == 'c')
++      continue;
++  #endif
++    String tmp = path(capSlot, plane, true), dst = path(capSlot, plane, false);
++    if (ok)
++    {
++      LittleFS.remove(dst);
++      ok = LittleFS.rename(tmp, dst);
++    }
++    else
++      LittleFS.remove(tmp);
++  }
++  if (!ok)
++    forget(capSlot);
++  Logger::log<Logger::Topic::IMAGE>("ScreenStore: obrázek {} {}\n", NAMES[capSlot], ok ? "uložen" : "neuložen");
++  return ok;
++}
++
++void forget(Slot slot)
++{
++  if (!mountFs())
++    return;
++  LittleFS.remove(path(slot, 'k', false));
++  LittleFS.remove(path(slot, 'c', false));
++}
++
++bool show(Slot slot)
++{
++  if (!mountFs())
++    return false;
++  size_t rb = rowBytes(), total = rb * Display::getResolutionY();
++  File k = LittleFS.open(path(slot, 'k', false), "r");
++  if (!k || k.size() != total)
++    return false;
++  #ifdef TYPE_3C
++  File c = LittleFS.open(path(slot, 'c', false), "r");
++  if (!c || c.size() != total)
++    return false;
++  #endif
++  uint8_t *bufK = (uint8_t *)malloc(rb * CHUNK_ROWS);
++  uint8_t *bufC = nullptr;
++  #ifdef TYPE_3C
++  bufC = (uint8_t *)malloc(rb * CHUNK_ROWS);
++  if (!bufC)
++  {
++    free(bufK);
++    return false;
++  }
++  #endif
++  if (!bufK)
++    return false;
++
++  Logger::log<Logger::Topic::IMAGE>("ScreenStore: zobrazuji {} z paměti\n", NAMES[slot]);
++  Display::initDirectStreaming(false);
++  bool ok = true;
++  for (uint16_t y = 0; y < Display::getResolutionY() && ok; y += CHUNK_ROWS)
++  {
++    uint16_t rows = min<uint16_t>(CHUNK_ROWS, Display::getResolutionY() - y);
++    size_t n = rb * rows;
++    ok = k.read(bufK, n) == n;
++  #ifdef TYPE_3C
++    ok = ok && c.read(bufC, n) == n;
++  #endif
++    if (ok)
++      Display::writeRowsDirect(y, rows, bufK, bufC);
++  }
++  free(bufK);
++  free(bufC);
++  if (ok)
++    Display::finishDirectStreaming();
++  return ok;
++}
++} // namespace ScreenStore
++
++#endif // ZO_SCREEN_STORE
+diff --git a/src/screen_store.h b/src/screen_store.h
+new file mode 100644
+index 0000000..e10663e
+--- /dev/null
++++ b/src/screen_store.h
+@@ -0,0 +1,41 @@
++#ifndef SCREEN_STORE_H
++#define SCREEN_STORE_H
++
++// Uložené obrázky ve flash (LittleFS): hlavní obsah a obrazovka po dotyku (patch 07).
++// Řádky, které jdou při přímém streamování do displeje (Display::writeRowsDirect), se
++// zároveň zapíší do souboru; soubor platí, jen když přišly všechny řádky popořadě.
++// Zobrazení z paměti pošle řádky stejnou cestou zpátky do displeje – bez Wi-Fi.
++// Jen černobílé a 3barevné displeje (1 bit na pixel v jedné, resp. dvou rovinách).
++
++#include <Arduino.h>
++
++#include "display.h"
++
++#if defined(ZO_TOUCH_PIN) && (defined(TYPE_BW) || defined(TYPE_3C))
++  #define ZO_SCREEN_STORE
++#endif
++
++namespace ScreenStore
++{
++enum Slot : uint8_t
++{
++  MAIN = 0,
++  SECONDARY = 1
++};
++
++#ifdef ZO_SCREEN_STORE
++// Začne ukládat řádky, které půjdou do displeje; endCapture() vrátí true, když je obrázek celý.
++void beginCapture(Slot slot);
++bool endCapture();
++// Vykreslí uložený obrázek (plné překreslení); false = není uložený nebo je poškozený.
++bool show(Slot slot);
++void forget(Slot slot);
++#else
++inline void beginCapture(Slot) {}
++inline bool endCapture() { return false; }
++inline bool show(Slot) { return false; }
++inline void forget(Slot) {}
++#endif
++} // namespace ScreenStore
++
++#endif // SCREEN_STORE_H
+diff --git a/src/touch.cpp b/src/touch.cpp
+new file mode 100644
+index 0000000..09d9e54
+--- /dev/null
++++ b/src/touch.cpp
+@@ -0,0 +1,126 @@
++#include "touch.h"
++
++#ifdef ZO_TOUCH_PIN
++
++  #include <driver/rtc_io.h>
++  #include <esp_sleep.h>
++  #include <sys/time.h>
++
++  #include "board.h"
++  #include "logger.h"
++  #include "screen_store.h"
++  #include "state_manager.h"
++
++  #ifndef ZO_TOUCH_POWER_PIN
++    #error "ZO_TOUCH_PIN potřebuje ZO_TOUCH_POWER_PIN (napájení TTP223 z GPIO)"
++  #endif
++
++// Čas je z hodin RTC: běží i v deep sleepu, po resetu začíná od nuly (stejně jako tyto proměnné).
++RTC_DATA_ATTR uint8_t rtc_screen = ScreenStore::MAIN;     // co je teď na displeji
++RTC_DATA_ATTR int64_t rtc_secondaryAt = -1000000;         // kdy se stáhla obrazovka po dotyku (s)
++RTC_DATA_ATTR int64_t rtc_regularAt = 0;                  // plánované probuzení podle serveru (s)
++RTC_DATA_ATTR uint16_t rtc_screenSeconds = 60;            // jak dlouho ukázat obrazovku po dotyku
++RTC_DATA_ATTR uint16_t rtc_screenMaxAge = 300;            // do jakého stáří ji ukázat z paměti
++RTC_DATA_ATTR bool rtc_touchPowered = false;              // TTP223 už je napájený (kalibrace proběhla)
++
++namespace Touch
++{
++static constexpr int64_t MIN_LEFT_S = 15; // tak blízko plánovaného probuzení už rovnou na server
++static bool online = false;
++
++static int64_t nowS()
++{
++  struct timeval tv;
++  gettimeofday(&tv, nullptr);
++  return tv.tv_sec;
++}
++
++static void sleepFor(int64_t seconds)
++{
++  if (seconds < 5)
++    seconds = 5;
++  Logger::log<Logger::Topic::SYSTEM>("Touch: spánek {} s bez Wi-Fi\n", (long)seconds);
++  Board::enterDeepSleepMode((uint64_t)seconds); // nevrací se
++}
++
++void handleWake()
++{
++  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
++  bool touched = cause == ESP_SLEEP_WAKEUP_EXT1 && (esp_sleep_get_ext1_wakeup_status() & (1ULL << ZO_TOUCH_PIN));
++  int64_t now = nowS(), left = rtc_regularAt - now;
++
++  if (touched && rtc_screen == ScreenStore::MAIN)
++  {
++    Logger::log<Logger::Topic::BTN>("Touch: dotek na hlavní obrazovce\n");
++    if (now - rtc_secondaryAt < rtc_screenMaxAge && left > MIN_LEFT_S && ScreenStore::show(ScreenStore::SECONDARY))
++    {
++      rtc_screen = ScreenStore::SECONDARY;
++      sleepFor(min<int64_t>(rtc_screenSeconds, left));
++    }
++    online = true; // obrazovka po dotyku ze serveru
++    return;
++  }
++  // dotek na obrazovce po dotyku, nebo uplynula její doba: zpět na hlavní obrázek z paměti
++  if (rtc_screen == ScreenStore::SECONDARY && (touched || cause == ESP_SLEEP_WAKEUP_TIMER))
++  {
++    Logger::log<Logger::Topic::BTN>("Touch: návrat na hlavní obrazovku ({})\n", touched ? "dotek" : "uplynula doba");
++    if (left > MIN_LEFT_S && ScreenStore::show(ScreenStore::MAIN))
++    {
++      rtc_screen = ScreenStore::MAIN;
++      sleepFor(left);
++    }
++    // hlavní obrázek v paměti není, nebo je čas na plánované probuzení: stáhnout ho znovu
++    // (Timestamp 0 = server pošle obrázek, i když se obsah nezměnil)
++    StateManager::setTimestamp(0);
++  }
++}
++
++bool wantsSecondary() { return online; }
++
++void noteRegularSleep(uint64_t seconds) { rtc_regularAt = nowS() + (int64_t)seconds; }
++
++void afterDraw(bool secondary, bool saved, uint64_t regularSleep, uint16_t screenSeconds, uint16_t maxAge)
++{
++  rtc_screen = secondary ? ScreenStore::SECONDARY : ScreenStore::MAIN;
++  if (!secondary)
++    return;
++  rtc_secondaryAt = saved ? nowS() : -1000000;
++  rtc_screenSeconds = screenSeconds;
++  rtc_screenMaxAge = maxAge;
++  StateManager::setSleepDuration(min<uint64_t>(screenSeconds, regularSleep));
++}
++
++void prepareSleep()
++{
++  const gpio_num_t pwr = (gpio_num_t)ZO_TOUCH_POWER_PIN, pin = (gpio_num_t)ZO_TOUCH_PIN;
++  // napájení TTP223 (1,5 µA) z GPIO – drží se i v deep sleepu
++  rtc_gpio_init(pwr);
++  rtc_gpio_set_direction(pwr, RTC_GPIO_MODE_OUTPUT_ONLY);
++  rtc_gpio_set_level(pwr, 1);
++  rtc_gpio_hold_en(pwr);
++  if (!rtc_touchPowered)
++  {
++    delay(500); // TTP223 se po zapnutí kalibruje
++    rtc_touchPowered = true;
++  }
++  // prst ještě na tlačítku: počkat, jinak by deska hned znovu vstala
++  pinMode(pin, INPUT_PULLDOWN);
++  uint32_t start = millis();
++  while (digitalRead(pin) == HIGH && millis() - start < 3000)
++    delay(20);
++  if (digitalRead(pin) == HIGH)
++  {
++    Logger::log<Logger::Level::WARNING, Logger::Topic::BTN>("Touch: tlačítko stále aktivní, spánek bez buzení dotykem\n");
++    return;
++  }
++  // pull-down drží vstup v LOW i bez připojeného tlačítka (potřebuje zapnutou doménu RTC_PERIPH)
++  rtc_gpio_init(pin);
++  rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY);
++  rtc_gpio_pullup_dis(pin);
++  rtc_gpio_pulldown_en(pin);
++  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
++  esp_sleep_enable_ext1_wakeup(1ULL << ZO_TOUCH_PIN, ESP_EXT1_WAKEUP_ANY_HIGH);
++}
++} // namespace Touch
++
++#endif // ZO_TOUCH_PIN
+diff --git a/src/touch.h b/src/touch.h
+new file mode 100644
+index 0000000..23a227b
+--- /dev/null
++++ b/src/touch.h
+@@ -0,0 +1,29 @@
++#ifndef TOUCH_H
++#define TOUCH_H
++
++// Dotykové tlačítko TTP223 (patch 07): výstup na ZO_TOUCH_PIN (RTC pin, HIGH = dotek),
++// napájení z ZO_TOUCH_POWER_PIN, který firmware drží v HIGH i v deep sleepu.
++//   dotek na hlavní obrazovce  -> obrazovka po dotyku z paměti (je-li mladší než ScreenMaxAge),
++//                                 jinak dotaz na server s "wakeupReason": "button"
++//   dotek na obrazovce po dotyku nebo uplynutí ScreenSeconds -> hlavní obrázek z paměti, bez Wi-Fi
++//   plánované probuzení během obrazovky po dotyku -> běžný dotaz a hlavní obrázek se vykreslí vždy
++
++#include <Arduino.h>
++
++namespace Touch
++{
++#ifdef ZO_TOUCH_PIN
++// Hned po startu: vyřídí probuzení bez Wi-Fi (pak rovnou usne a nevrátí se), jinak připraví dotaz.
++void handleWake();
++// Dotaz na server má říct, že jde o dotek (obrazovka po dotyku).
++bool wantsSecondary();
++// Po odpovědi serveru: kdy je další plánované probuzení (s od teď).
++void noteRegularSleep(uint64_t seconds);
++// Po vykreslení obrázku ze serveru (saved = obrázek se uložil do paměti).
++void afterDraw(bool secondary, bool saved, uint64_t regularSleep, uint16_t screenSeconds, uint16_t maxAge);
++// Těsně před deep sleepem: napájení tlačítka a buzení dotykem.
++void prepareSleep();
++#endif
++} // namespace Touch
++
++#endif // TOUCH_H

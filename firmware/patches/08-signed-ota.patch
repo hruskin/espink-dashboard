@@ -1,0 +1,513 @@
+diff --git a/src/http_client.cpp b/src/http_client.cpp
+index d5b45c4..2c41c14 100644
+--- a/src/http_client.cpp
++++ b/src/http_client.cpp
+@@ -21,7 +21,7 @@
+ 
+ // External configuration
+ extern const char *host;
+-extern const uint16_t serverPort;
++extern uint16_t serverPort;
+ extern const char *firmware;
+ 
+ // Timeouts for HTTP operations
+@@ -39,6 +39,11 @@ HttpClient::HttpClient()
+       m_screenSecondary(false),
+       m_screenSeconds(60),
+       m_screenMaxAge(300),
++#ifdef ZO_SIGNED_OTA
++      m_signedOta(false),
++      m_signedOtaSize(0),
++      m_signedOtaSigLen(0),
++#endif
+       m_imageDataReady(false),
+       m_jsonPayload("")
+ {
+@@ -60,6 +65,11 @@ void HttpClient::buildJsonPayload()
+   m_jsonDoc["apiVersion"] = firmware;  // tells server what are firmware capabilities, same as fwVersion in our case
+   m_jsonDoc["buildDate"] = BUILD_DATE; // got from scripts/set_build_date.py before build
+   m_jsonDoc["board"] = Board::getBoardType();
++#ifdef ZO_SIGNED_OTA
++  // podepsaná OTA: id kódu (server porovná s nabízeným) a prostředí pro GET /ota/<env>
++  m_jsonDoc["zoBuild"] = ZO_BUILD;
++  m_jsonDoc["otaEnv"] = ZO_OTA_ENV;
++#endif
+ 
+   // System info
+   JsonObject system = m_jsonDoc["system"].to<JsonObject>();
+@@ -189,6 +199,9 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+     m_screenSecondary = false;
+     m_screenSeconds = 60;
+     m_screenMaxAge = 300;
++#ifdef ZO_SIGNED_OTA
++    m_signedOta = false;
++#endif
+   }
+ 
+   while (m_client.connected() || m_client.available())
+@@ -282,6 +295,17 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+         m_screenMaxAge = constrain(line.substring(14).toInt(), 0L, 3600L); // Skip "ScreenMaxAge: "
+         Logger::log<Logger::Topic::HEADER>("ScreenMaxAge: {}\n", m_screenMaxAge);
+       }
++#ifdef ZO_SIGNED_OTA
++      if (line.startsWith("OtaUpdate: "))
++      {
++        m_signedOta = parseSignedOta(line.substring(11)); // Skip "OtaUpdate: "
++        if (m_signedOta)
++          Logger::log<Logger::Topic::HEADER>("OtaUpdate: {} B\n", m_signedOtaSize);
++        else
++          Logger::log<Logger::Level::WARNING, Logger::Topic::HEADER>("OtaUpdate: neplatná hlavička, ignoruji\n");
++      }
++#endif
++
+       // "Screen: " i s mezerou – jinak by chytilo i ScreenSeconds/ScreenMaxAge
+       if (line.startsWith("Screen: "))
+       {
+@@ -311,6 +335,9 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+   // Is there a problem? Fallback to default deep sleep time to try again soon
+   if (!connectionOk)
+   {
++#ifdef ZO_SIGNED_OTA
++    m_signedOta = false;
++#endif
+     m_sleepDuration = StateManager::DEFAULT_SLEEP_SECONDS;
+     return false;
+   }
+@@ -353,6 +380,59 @@ bool HttpClient::parseHeaders(bool checkTimestampOnly, uint64_t storedTimestamp)
+   return true;
+ }
+ 
++#ifdef ZO_SIGNED_OTA
++static int8_t hexNibble(char c)
++{
++  if (c >= '0' && c <= '9')
++    return c - '0';
++  if (c >= 'a' && c <= 'f')
++    return c - 'a' + 10;
++  if (c >= 'A' && c <= 'F')
++    return c - 'A' + 10;
++  return -1;
++}
++
++// hex -> bajty; false při neplatném znaku, liché délce nebo přetečení
++static bool parseHex(const String &hex, uint8_t *out, size_t maxLen, size_t *outLen)
++{
++  size_t len = hex.length();
++  if (len == 0 || len % 2 || len / 2 > maxLen)
++    return false;
++  for (size_t i = 0; i < len; i += 2)
++  {
++    int8_t hi = hexNibble(hex[i]), lo = hexNibble(hex[i + 1]);
++    if (hi < 0 || lo < 0)
++      return false;
++    out[i / 2] = (uint8_t)((hi << 4) | lo);
++  }
++  *outLen = len / 2;
++  return true;
++}
++
++// "<velikost> <sha256 hex> <podpis hex>"; velikost musí se vejít do OTA oddílu
++bool HttpClient::parseSignedOta(String value)
++{
++  value.trim();
++  int s1 = value.indexOf(' ');
++  int s2 = s1 < 0 ? -1 : value.indexOf(' ', s1 + 1);
++  if (s2 < 0)
++    return false;
++  String sizeStr = value.substring(0, s1);
++  long size = sizeStr.toInt();
++  size_t shaLen = 0;
++  if (size <= 0 || String(size) != sizeStr || (size_t)size > SignedOta::maxSize())
++    return false;
++  if (!parseHex(value.substring(s1 + 1, s2), m_signedOtaSha, sizeof(m_signedOtaSha), &shaLen) ||
++      shaLen != sizeof(m_signedOtaSha))
++    return false;
++  if (!parseHex(value.substring(s2 + 1), m_signedOtaSig, sizeof(m_signedOtaSig), &m_signedOtaSigLen) ||
++      m_signedOtaSigLen < 8)
++    return false;
++  m_signedOtaSize = (uint32_t)size;
++  return true;
++}
++#endif
++
+ bool HttpClient::checkForUpdate(bool timestampCheck, bool keepConnectionOpen)
+ {
+   m_imageDataReady = false;
+diff --git a/src/http_client.h b/src/http_client.h
+index 2e4fdfe..c8f7f29 100644
+--- a/src/http_client.h
++++ b/src/http_client.h
+@@ -26,6 +26,8 @@
+ #include <ArduinoJson.h>
+ #include <WiFi.h>
+ 
++#include "signed_ota.h"
++
+ class HttpClient
+ {
+ public:
+@@ -69,6 +71,19 @@ public:
+ 
+   uint16_t getScreenMaxAge() const { return m_screenMaxAge; }
+ 
++#ifdef ZO_SIGNED_OTA
++  // Podepsaná OTA (patch 08): hlavička "OtaUpdate: <velikost> <sha256 hex> <podpis hex>"
++  bool hasSignedOta() const { return m_signedOta; }
++
++  uint32_t getSignedOtaSize() const { return m_signedOtaSize; }
++
++  const uint8_t *getSignedOtaSha() const { return m_signedOtaSha; }
++
++  const uint8_t *getSignedOtaSig() const { return m_signedOtaSig; }
++
++  size_t getSignedOtaSigLen() const { return m_signedOtaSigLen; }
++#endif
++
+   // Perform OTA firmware update if requested by server
+   // Returns true if OTA was successful (device will restart), false on failure
+   bool performOTAUpdate();
+@@ -100,6 +115,14 @@ private:
+   bool m_screenSecondary;
+   uint16_t m_screenSeconds;
+   uint16_t m_screenMaxAge;
++#ifdef ZO_SIGNED_OTA
++  bool m_signedOta;
++  uint32_t m_signedOtaSize;
++  uint8_t m_signedOtaSha[SignedOta::SHA_LEN];
++  uint8_t m_signedOtaSig[SignedOta::MAX_SIG_LEN];
++  size_t m_signedOtaSigLen;
++  bool parseSignedOta(String value);
++#endif
+   bool m_imageDataReady;
+   String m_jsonPayload;
+   JsonDocument m_jsonDoc;
+diff --git a/src/main.cpp b/src/main.cpp
+index ab78601..29d9870 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -32,6 +32,7 @@
+ #include "improv_handler.h"
+ #include "logger.h"
+ #include "screen_store.h"
++#include "signed_ota.h"
+ #include "state_manager.h"
+ #include "streaming_handler.h"
+ #include "touch.h"
+@@ -69,9 +70,10 @@ struct ZoConfig
+ };
+ extern "C" __attribute__((used)) const volatile ZoConfig zoConfig = {"ZOCFG1:espink", ZO_HOST, ZO_STR(ZO_PORT),
+                                                                      ZO_AP_PASSWORD};
++// nekonstantní: neutrální binárka z OTA je přepne na konfiguraci z NVS (patch 08)
+ const char *host = (const char *)zoConfig.host;
+-extern const uint16_t serverPort = (uint16_t)atoi((const char *)zoConfig.port);
+-const String wifiPassword = String((const char *)zoConfig.apPassword);
++uint16_t serverPort = (uint16_t)atoi((const char *)zoConfig.port);
++String wifiPassword = String((const char *)zoConfig.apPassword);
+ const String urlWiki = "https://wiki.zivyobraz.eu";
+ extern const char *const NVS_NAMESPACE = "zivyobraz";
+ 
+@@ -293,6 +295,19 @@ void handleConnectedState()
+   Touch::noteRegularSleep(httpClient.getSleepDuration());
+ #endif
+ 
++#ifdef ZO_SIGNED_OTA
++  // Podepsaná OTA (i když se obrázek nezměnil). Ne u obrazovky po dotyku – na tu se čeká
++  // a restart by ji zahodil; server OTA nabídne znovu při běžném probuzení.
++  if (httpClient.hasSignedOta() && !httpClient.isSecondaryScreen())
++  {
++    httpClient.stop();
++    SignedOta::run(host, serverPort, httpClient.getSignedOtaSize(), httpClient.getSignedOtaSha(),
++                   httpClient.getSignedOtaSig(), httpClient.getSignedOtaSigLen());
++    // při úspěchu restart, sem jen při chybě – pokračuje se jako bez OTA
++    Logger::log<Logger::Level::WARNING, Logger::Topic::SYSTEM>("OTA: aktualizace se nezdařila, pokračuji\n");
++  }
++#endif
++
+   if (updateAvailable)
+   {
+     // Re-evaluate direct streaming: rotation requires paged mode
+@@ -423,6 +438,10 @@ void setup()
+   Serial.begin(115200);
+   Logger::log<Logger::Topic::SYSTEM>("Starting firmware for Zivy Obraz service\n");
+ 
++#ifdef ZO_SIGNED_OTA
++  SignedOta::applyStoredConfig(); // před Wi-Fi (heslo AP) i Touch (server)
++#endif
++
+   Board::setupHW();
+ 
+   handleButtonActions();
+diff --git a/src/signed_ota.cpp b/src/signed_ota.cpp
+new file mode 100644
+index 0000000..9d1e24c
+--- /dev/null
++++ b/src/signed_ota.cpp
+@@ -0,0 +1,231 @@
++#include "signed_ota.h"
++
++#ifdef ZO_SIGNED_OTA
++
++  #include <HTTPClient.h>
++  #include <Preferences.h>
++  #include <Update.h>
++  #include <WiFiClient.h>
++  #include <esp_ota_ops.h>
++  #include <mbedtls/pk.h>
++  #include <mbedtls/sha256.h>
++  #include <mbedtls/version.h>
++
++  #include "logger.h"
++  #include "ota_pubkey.h"
++  #include "utils.h"
++
++  #ifndef ZO_OTA_ENV
++    #error "ZO_SIGNED_OTA potřebuje ZO_OTA_ENV (název prostředí, GET /ota/<env>)"
++  #endif
++
++  // mbedtls 2.x (Arduino 2.0) má funkce s _ret, 3.x už bez
++  #if MBEDTLS_VERSION_NUMBER < 0x03000000
++    #define ZO_SHA256_STARTS mbedtls_sha256_starts_ret
++    #define ZO_SHA256_UPDATE mbedtls_sha256_update_ret
++    #define ZO_SHA256_FINISH mbedtls_sha256_finish_ret
++  #else
++    #define ZO_SHA256_STARTS mbedtls_sha256_starts
++    #define ZO_SHA256_UPDATE mbedtls_sha256_update
++    #define ZO_SHA256_FINISH mbedtls_sha256_finish
++  #endif
++
++  // Neutrální hodnoty bloku ZOCFG1 = ty, se kterými sestavuje ../build-addon.sh (musí sedět)
++  #ifndef ZO_NEUTRAL_HOST
++    #define ZO_NEUTRAL_HOST "homeassistant.local"
++  #endif
++  #ifndef ZO_NEUTRAL_PORT
++    #define ZO_NEUTRAL_PORT 8099
++  #endif
++  #ifndef ZO_NEUTRAL_AP_PASSWORD
++    #define ZO_NEUTRAL_AP_PASSWORD "zivyobraz"
++  #endif
++
++extern const char *host;
++extern uint16_t serverPort;
++extern String wifiPassword;
++
++namespace SignedOta
++{
++static const char *const CFG_NS = "zocfg"; // konfigurace serveru pro neutrální binárku z OTA
++static constexpr uint32_t CONNECT_TIMEOUT_MS = 5000;
++static constexpr uint32_t IDLE_TIMEOUT_MS = 10000;
++static constexpr uint32_t TOTAL_TIMEOUT_MS = 180000;
++
++static char storedHost[64]; // host z NVS (ukazatel host se přepne sem)
++
++size_t maxSize()
++{
++  const esp_partition_t *p = esp_ota_get_next_update_partition(nullptr);
++  return p ? p->size : 0;
++}
++
++void applyStoredConfig()
++{
++  if (strcmp(host, ZO_NEUTRAL_HOST) != 0 || serverPort != ZO_NEUTRAL_PORT || wifiPassword != ZO_NEUTRAL_AP_PASSWORD)
++    return; // instalátor / USB build s vlastní konfigurací má přednost
++
++  Preferences prefs;
++  if (!prefs.begin(CFG_NS, true))
++    return; // nic uloženo
++  String h = prefs.getString("host", "");
++  uint16_t port = prefs.getUShort("port", 0);
++  String ap = prefs.getString("ap", "");
++  prefs.end();
++
++  if (h.length() == 0 || h.length() >= sizeof(storedHost) || port == 0 || ap.length() < 8)
++    return;
++  strlcpy(storedHost, h.c_str(), sizeof(storedHost));
++  host = storedHost;
++  serverPort = port;
++  wifiPassword = ap;
++  Logger::log<Logger::Topic::SYSTEM>("OTA: konfigurace serveru z NVS: {}:{}\n", host, serverPort);
++}
++
++// Aktuální konfiguraci uloží, ať ji neutrální binárka po restartu převezme.
++static bool saveConfig()
++{
++  Preferences prefs;
++  if (!prefs.begin(CFG_NS))
++    return false;
++  bool ok = true;
++  if (prefs.getString("host", "") != host)
++    ok &= prefs.putString("host", host) > 0;
++  if (prefs.getUShort("port", 0) != serverPort)
++    ok &= prefs.putUShort("port", serverPort) > 0;
++  if (prefs.getString("ap", "") != wifiPassword)
++    ok &= prefs.putString("ap", wifiPassword) > 0;
++  prefs.end();
++  return ok;
++}
++
++static bool verifySignature(const uint8_t *hash, const uint8_t *sig, size_t sigLen)
++{
++  mbedtls_pk_context pk;
++  mbedtls_pk_init(&pk);
++  // PEM: délka včetně koncové nuly
++  int rc = mbedtls_pk_parse_public_key(&pk, (const unsigned char *)OTA_PUBKEY_PEM, sizeof(OTA_PUBKEY_PEM));
++  if (rc == 0 && !mbedtls_pk_can_do(&pk, MBEDTLS_PK_ECDSA))
++    rc = -1;
++  if (rc == 0)
++    rc = mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, SHA_LEN, sig, sigLen);
++  mbedtls_pk_free(&pk);
++  if (rc != 0)
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: podpis neplatný (-0x{})\n", String(-rc, HEX));
++  return rc == 0;
++}
++
++// Stáhne binárku do OTA oddílu a spočítá její SHA-256. Update.end() nevolá.
++static bool download(const char *srvHost, uint16_t port, uint32_t size, uint8_t *hash)
++{
++  WiFiClient client;
++  HTTPClient http;
++  http.setReuse(false);
++  http.setConnectTimeout(CONNECT_TIMEOUT_MS);
++  http.setTimeout(IDLE_TIMEOUT_MS);
++  if (!http.begin(client, srvHost, port, "/ota/" ZO_OTA_ENV))
++    return false;
++  http.addHeader("X-API-Key", String(Utils::getStoredAPIKey()));
++
++  int code = http.GET();
++  int len = http.getSize();
++  if (code != HTTP_CODE_OK || len != (int)size)
++  {
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: HTTP {}, délka {} (čekáno {})\n", code, len,
++                                                             size);
++    http.end();
++    return false;
++  }
++
++  if (!Update.begin(size, U_FLASH))
++  {
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: Update.begin: {}\n", Update.errorString());
++    http.end();
++    return false;
++  }
++
++  mbedtls_sha256_context sha;
++  mbedtls_sha256_init(&sha);
++  ZO_SHA256_STARTS(&sha, 0);
++
++  static uint8_t buf[1024]; // statický – ne na zásobníku smyčky
++  uint32_t done = 0;
++  uint32_t start = millis(), lastData = start;
++  while (done < size)
++  {
++    size_t avail = client.available();
++    if (avail == 0)
++    {
++      uint32_t now = millis();
++      if (!client.connected() || now - lastData > IDLE_TIMEOUT_MS || now - start > TOTAL_TIMEOUT_MS)
++        break;
++      delay(1);
++      continue;
++    }
++    size_t want = min<size_t>(min<size_t>(avail, sizeof(buf)), size - done);
++    int n = client.read(buf, want);
++    if (n <= 0)
++      break;
++    if (Update.write(buf, n) != (size_t)n)
++    {
++      Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: Update.write: {}\n", Update.errorString());
++      break;
++    }
++    ZO_SHA256_UPDATE(&sha, buf, n);
++    done += n;
++    lastData = millis();
++  }
++  ZO_SHA256_FINISH(&sha, hash);
++  mbedtls_sha256_free(&sha);
++  http.end();
++
++  Logger::log<Logger::Topic::SYSTEM>("OTA: staženo {} / {} B za {} ms\n", done, size, millis() - start);
++  return done == size;
++}
++
++bool run(const char *srvHost, uint16_t port, uint32_t size, const uint8_t *sha, const uint8_t *sig, size_t sigLen)
++{
++  Logger::log<Logger::Topic::SYSTEM>("OTA: stahuji firmware {} B z /ota/{}\n", size, ZO_OTA_ENV);
++
++  uint8_t hash[SHA_LEN];
++  if (!download(srvHost, port, size, hash))
++  {
++    Update.abort();
++    return false;
++  }
++  // nejdřív hash proti hlavičce (rychlé odhalení poškozeného přenosu), pak podpis
++  if (memcmp(hash, sha, SHA_LEN) != 0)
++  {
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: SHA-256 nesedí s hlavičkou\n");
++    Update.abort();
++    return false;
++  }
++  if (!verifySignature(hash, sig, sigLen))
++  {
++    Update.abort();
++    return false;
++  }
++
++  // bez uložené konfigurace by neutrální binárka nenašla server – raději zůstat u starého firmwaru
++  if (!saveConfig())
++  {
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: konfiguraci serveru nejde uložit do NVS\n");
++    Update.abort();
++    return false;
++  }
++
++  if (!Update.end(true))
++  {
++    Logger::log<Logger::Level::ERROR, Logger::Topic::SYSTEM>("OTA: Update.end: {}\n", Update.errorString());
++    Update.abort();
++    return false;
++  }
++
++  Logger::log<Logger::Topic::SYSTEM>("OTA: podpis v pořádku, restartuji do nového firmwaru\n");
++  delay(100);
++  ESP.restart();
++  return true; // sem se nedojde
++}
++} // namespace SignedOta
++
++#endif // ZO_SIGNED_OTA
+diff --git a/src/signed_ota.h b/src/signed_ota.h
+new file mode 100644
+index 0000000..dfceda8
+--- /dev/null
++++ b/src/signed_ota.h
+@@ -0,0 +1,31 @@
++#ifndef SIGNED_OTA_H
++#define SIGNED_OTA_H
++
++// Podepsaná aktualizace vzduchem (patch 08). Server v odpovědi na timestampCheck=1 pošle
++//   OtaUpdate: <velikost> <sha256 hex> <podpis hex>
++// (podpis = DER ECDSA P-256 přes SHA-256 binárky). Deska stáhne GET /ota/<ZO_OTA_ENV>
++// se svým X-API-Key, ověří SHA-256 i podpis veřejným klíčem z ota_pubkey.h (generuje
++// ../prepare.sh) a teprve pak nový firmware aktivuje. Upstreamová X-OTA-Update zůstává vypnutá.
++
++#include <Arduino.h>
++
++namespace SignedOta
++{
++#ifdef ZO_SIGNED_OTA
++static constexpr size_t SHA_LEN = 32;
++static constexpr size_t MAX_SIG_LEN = 72; // DER ECDSA P-256 má nejvýš 72 B
++
++// Největší binárka, která se vejde do volného OTA oddílu (0 = OTA oddíl chybí).
++size_t maxSize();
++
++// Na začátku setup(): neutrální binárka (z OTA / bez přepsaného bloku ZOCFG1) převezme
++// konfiguraci serveru uloženou v NVS. Binárka s vlastní konfigurací má přednost.
++void applyStoredConfig();
++
++// Stáhne, ověří a aktivuje firmware. Při úspěchu restartuje (nevrátí se),
++// jinak vrátí false a deska běží dál se stávajícím firmwarem.
++bool run(const char *host, uint16_t port, uint32_t size, const uint8_t *sha, const uint8_t *sig, size_t sigLen);
++#endif
++} // namespace SignedOta
++
++#endif // SIGNED_OTA_H

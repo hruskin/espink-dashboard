@@ -147,6 +147,16 @@ const RESET = { deepsleep: "probuzení ze spánku", poweron: "zapnutí nebo rese
   panic: "pád firmwaru", sw: "restart firmwaru", wdt: "watchdog (zaseknutí)", int_wdt: "watchdog (zaseknutí)", task_wdt: "watchdog (zaseknutí)", ext: "tlačítko reset" };
 const every = v => v == null ? "teď nebudí (spí do dalšího okna)" : v >= 3600 ? "1× za hodinu" : `každých ${Math.round(v / 60)} min`;
 const wifi = r => r == null ? "–" : `${r} dBm (${r > -67 ? "dobrý" : r > -75 ? "slušný" : "slabý"})`;
+// verze, build a stav aktualizace vzduchem
+function firmware(d, o) {
+  const base = [d.fw, o.build && "build " + o.build].filter(Boolean).join(" · ") || "–";
+  if (!d.last_seen) return base;
+  const st = !o.build ? "bez aktualizace vzduchem (nahrát firmware s OTA přes USB)"
+    : o.pending ? `aktualizace na build ${o.available || "?"} naplánována` + (o.tried ? `, naposledy nabídnuta ${rel(o.tried)}` : ", čeká na probuzení (baterie nad 3,7 V)")
+    : o.available && o.available !== o.build ? `k dispozici build ${o.available}`
+    : o.done ? `aktualizováno ${rel(o.done)}` : o.available ? "aktuální" : "";
+  return st ? `${base} – ${st}` : base;
+}
 function render(D) {
   const L = Object.fromEntries(D.layouts.map(l => [l.id, l.name]));
   $("#list").replaceChildren(...(D.panels.length ? D.panels.map(p => {
@@ -163,7 +173,7 @@ function render(D) {
       ["Wi-Fi", wifi(d.rssi)],
       ["Doba překreslení", d.refresh_ms ? num(d.refresh_ms / 1000) + " s" : "–"], ["Poslední restart", RESET[d.reset_reason] || d.reset_reason || "–"],
       ["Otočení", p.rotate_used === D.default_rotate ? "normálně" : "vzhůru nohama"],
-      ["Data pro desku", p.size ? `${num(p.size / 1024)} kB (${D.image_format})` : "–"], ["Firmware", d.fw || "–"],
+      ["Data pro desku", p.size ? `${num(p.size / 1024)} kB (${D.image_format})` : "–"], ["Firmware", firmware(d, p.ota || {})],
       ["Teplota procesoru", d.cpu_temp != null ? Math.round(d.cpu_temp) + " °C" : "–"], ["MAC", p.mac]];
     if (p.error) rows.push(["Chyba vykreslení", p.error]);
     // nepovolená deska nedostává obrázek – upozornit hned nahoře, ne v tabulce

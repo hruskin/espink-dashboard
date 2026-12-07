@@ -134,6 +134,9 @@ def load_stats() -> dict:
                         "expect": s.get("expect") if isinstance(s.get("expect"), bool) else None,
                         "expect_at": text("expect_at"), "last_reason": text("last_reason"),
                         "next_wake": text("next_wake"), "problem_notified": s.get("problem_notified") is True,
+                        # aktualizace firmwaru vzduchem: naplánovaná ručně, poslední nabídka desce, dokončení
+                        "ota_pending": s.get("ota_pending") is True, "ota_tried": text("ota_tried"),
+                        "ota_done": text("ota_done"),
                         "reasons": {str(k)[:80]: int(v) for k, v in (s.get("reasons") or {}).items()
                                     if isinstance(v, int)} if isinstance(s.get("reasons"), dict) else {}}
     return out

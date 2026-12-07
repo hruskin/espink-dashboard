@@ -33,6 +33,9 @@ def default_name(mac: str, taken: set[str]) -> str:
 
 COLORS = ("bwr", "bw")
 
+BUTTON_SECONDS, BUTTON_MIN_S, BUTTON_MAX_S = 60, 10, 600   # jak dlouho deska ukazuje obrazovku po dotyku
+
+
 def sanitize(raw: dict, layouts: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("neplatný panel")
@@ -48,6 +51,13 @@ def sanitize(raw: dict, layouts: dict) -> dict:
     night = raw.get("night_layout")  # rozvržení pro poslední obraz před nocí; "" = beze změny
     if not isinstance(night, str) or night not in layouts:
         night = ""
+    button = raw.get("button_layout")  # obrazovka po dotyku (tlačítko na desce); "" = žádná
+    if not isinstance(button, str) or button not in layouts:
+        button = ""
+    try:
+        button_s = min(BUTTON_MAX_S, max(BUTTON_MIN_S, int(raw.get("button_seconds") or BUTTON_SECONDS)))
+    except (TypeError, ValueError):
+        raise ValueError(f"neplatná doba zobrazení po dotyku: {raw.get('button_seconds')}")
     sensor = str(raw.get("battery_sensor") or "").strip()
     if sensor and not (ENTITY_RE.match(sensor) and sensor.startswith("sensor.")):
         raise ValueError(f"senzor baterie musí být entita sensor.…: {sensor}")
@@ -60,7 +70,8 @@ def sanitize(raw: dict, layouts: dict) -> dict:
     colors = raw.get("colors") or "bwr"
     if colors not in COLORS:
         raise ValueError(f"neplatné barvy displeje: {colors}")
-    return {"mac": mac, "name": name, "layout": lid, "night_layout": night, "schedule": check_rules(raw.get("schedule")),
+    return {"mac": mac, "name": name, "layout": lid, "night_layout": night, "button_layout": button, "button_seconds": button_s,
+            "schedule": check_rules(raw.get("schedule")),
             "battery_sensor": sensor, "rotate": None if rotate is None else int(rotate), "colors": colors}
 
 
@@ -117,7 +128,7 @@ def load_stats() -> dict:
             text = lambda k: s.get(k) if isinstance(s.get(k), str) else None  # noqa: E731
             num = lambda k: int(s.get(k) or 0) if isinstance(s.get(k), (int, float)) else 0  # noqa: E731
             out[mac] = {"day": str(s.get("day") or ""), "wakes": num("wakes"), "redraws": num("redraws"),
-                        "unchanged": num("unchanged"), "missed": num("missed"),
+                        "unchanged": num("unchanged"), "missed": num("missed"), "touches": num("touches"),
                         "last_redraw": text("last_redraw"), "last_missed": text("last_missed"),
                         # čekané překreslení z minulého probuzení (potvrdí ho až to další)
                         "expect": s.get("expect") if isinstance(s.get("expect"), bool) else None,

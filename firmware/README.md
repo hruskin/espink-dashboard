@@ -104,6 +104,30 @@ Tlačítko GPIO40 se vyhodnocuje při startu, tedy když ho držíš během stis
 | 2–6 s | vymaže displej (na uskladnění) a usne |
 | > 6 s | smaže uložené WiFi údaje a restartuje (znovu se spustí AP) |
 
+## Dotykové tlačítko (ESPink 2.x, připravuje se – patch 07)
+
+Server (add-on od verze 0.21) už umí obrazovku po dotyku; firmware zatím ne. Návrh:
+
+- **Zapojení** TTP223 (pájecí plošky A i B nepropojené = výstup HIGH po dobu doteku):
+  výstup → GPIO13, napájení → GPIO14 (firmware ho drží v HIGH i v deep sleepu přes
+  RTC hold – µŠup napájení spíná GPIO2, ve spánku je vypnuté), GND → GND. GPIO13 a 14
+  jsou na konektoru µŠup SPI, jsou to RTC piny a nejsou to strapping piny. TTP223 bere
+  1,5 µA (max 3 µA).
+- **Probuzení**: vedle časovače ext1 `ANY_HIGH` na GPIO13. Do těla požadavku přidat
+  `"system": {"wakeupReason": "button"}` (u všech požadavků tohoto probuzení, i `timestampCheck=0`).
+- **Odpověď s obrazovkou po dotyku** má hlavičky `Screen: secondary`, `ScreenSeconds: <s>`
+  (jak dlouho ji ukázat) a `ScreenMaxAge: <s>` (do jakého stáří ji smí deska ukázat znovu
+  z paměti). Jiný `Timestamp` než u hlavního obsahu – **neukládat ho** jako Timestamp hlavního
+  obrázku. Bez hlavičky `Screen` je to běžná odpověď (hlavní obsah).
+- **Paměť**: oba obrázky (hlavní a po dotyku) jako surový snímek 800×480×1 bit (48 000 B)
+  do LittleFS v nevyužitém datovém oddílu; hlavní jen při změně. V RTC paměti: co je na
+  displeji, čas stažení obrazovky po dotyku a čas plánovaného probuzení.
+- **Chování**: dotek na hlavní obrazovce → obrazovka po dotyku z paměti (je-li mladší než
+  `ScreenMaxAge`), jinak Wi-Fi a dotaz se `wakeupReason`. Dotek na obrazovce po dotyku nebo
+  uplynutí `ScreenSeconds` → hlavní obrázek z paměti bez Wi-Fi, spánek do plánovaného
+  probuzení. Plánované probuzení během obrazovky po dotyku → běžný dotaz, a i při stejném
+  `Timestamp` vykreslit hlavní obrázek (z paměti, nebo stažený).
+
 ## Návrat na oficiální zivyobraz.eu
 
 Buď nahraj oficiální firmware přes [webový instalátor](https://zivyobraz.eu), nebo sestav tento projekt bez `ZO_HOST`/`ZO_PORT` a bez `-D USE_CLIENT_HTTP`. Firmware pak použije výchozí `cdn.zivyobraz.eu:443` přes HTTPS.
@@ -136,6 +160,7 @@ Ověřeno ve zdrojovém kódu upstreamu (`src/http_client.cpp`, `src/main.cpp`, 
   - `Timestamp: <int>` (`substring(11)`). Když se shoduje s hodnotou uloženou v RTC paměti, zařízení **nepřekresluje** a usne.
   - `PreciseSleep: <sekundy>` (`substring(14)`). Délka spánku. Bez této hlavičky zařízení spí 120 s. Ze spánku se odečte doba stahování a překreslení, nejvýš 60 s.
   - `Rotate: <int>` (volitelné). Jakákoli hodnota vypne přímé streamování a otočí obraz o 180°. **Nepoužívat**, rotaci dělá server.
+  - Obrazovka po dotyku (jen náš server a firmware s patchem 07): `Screen: secondary`, `ScreenSeconds`, `ScreenMaxAge`, viz [Dotykové tlačítko](#dotykové-tlačítko-espink-2x-připravuje-se--patch-07).
   - Volitelně `X-OTA-Update: <url>` (upstream firmware stáhne a nahraje firmware; **v našem sestavení vypnuto** přes `ZO_DISABLE_OTA` – po HTTP by šlo podvrhnout), `PartialRefresh` (3C panel to neumí), `ForceWifiFullScan`, `ShowNoWifiError: 0|1`.
 - **Tělo musí následovat hned za hlavičkami už v odpovědi na `timestampCheck=1`.** Firmware nechává spojení otevřené a obrázek z něj rovnou streamuje. Když `Timestamp` beze změny, tělo zahodí.
 - `Transfer-Encoding: chunked` **není podporované**, protože tělo se čte jako surové bajty. Server musí poslat `Content-Length`.

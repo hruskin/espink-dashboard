@@ -502,6 +502,11 @@ function panelCard(p) {
   const night = el("select");
   night.append(el("option", { value: "", textContent: "Beze změny" }),
                ...DATA.layouts.map(l => el("option", { value: l.id, textContent: l.name, selected: l.id === p.night_layout })));
+  // obrazovka po dotyku na tlačítko desky (firmware s tlačítkem) – na button_seconds s, pak zpět
+  const button = el("select");
+  button.append(el("option", { value: "", textContent: "Žádná (tlačítko nic nedělá)" }),
+                ...DATA.layouts.map(l => el("option", { value: l.id, textContent: l.name, selected: l.id === p.button_layout })));
+  const buttonS = el("input", { type: "number", min: 10, max: 600, step: 10, value: p.button_seconds || 60 });
   const edit = el("a", { className: "txtbtn", href: "./?l=" + encodeURIComponent(p.layout), title: "Upravit rozvržení" }, icon("pencil-outline"));
   lay.onchange = () => { edit.href = "./?l=" + encodeURIComponent(lay.value); };
   const sensor = el("input", { type: "text", value: p.battery_sensor, placeholder: "prázdné = nezapisovat", spellcheck: false });
@@ -523,12 +528,13 @@ function panelCard(p) {
   let card = null;
   const mark = () => { save.disabled = false; discard.hidden = false; dirty.add(p.mac); card?.classList.add("dirty"); };
   discard.onclick = () => { dirty.delete(p.mac); render(); toast("Změny panelu zahozeny."); };
-  [name, lay, night, sensor, rot, colors].forEach(i => i.addEventListener("input", mark));
+  [name, lay, night, button, buttonS, sensor, rot, colors].forEach(i => i.addEventListener("input", mark));
 
   save.onclick = async () => {
     save.disabled = true;
     try {
-      DATA = await post("panels/save", { mac: p.mac, name: name.value, layout: lay.value, night_layout: night.value, battery_sensor: sensor.value,
+      DATA = await post("panels/save", { mac: p.mac, name: name.value, layout: lay.value, night_layout: night.value,
+                                         button_layout: button.value, button_seconds: +buttonS.value || 60, battery_sensor: sensor.value,
                                          schedule: sched.rules(), rotate: rot.value === "" ? null : +rot.value, colors: colors.value });
       dirty.delete(p.mac); render(); toast(`Panel „${name.value.trim()}“ uložen. Změna se projeví při příštím probuzení desky.`);
     } catch (e) { save.disabled = false; toast("Nelze uložit: " + e.message); }
@@ -553,6 +559,8 @@ function panelCard(p) {
     el("div", { className: "pbody" }, zoom, el("div", {},
       el("div", { className: "grid2" }, field("Název", name), field("Rozvržení", el("div", { className: "withbtn" }, lay, edit))),
       field("Na noc", night, el("div", { className: "help", textContent: "Poslední obraz před dlouhým spánkem (aspoň 3 h podle rozvrhu) z tohoto rozvržení, sestavený k času ranního probuzení – ráno ukáže datum, jmeniny, události a předpověď nového dne." })),
+      el("div", { className: "grid2" }, field("Po dotyku", button), field("Jak dlouho (s)", buttonS)),
+      el("div", { className: "help", textContent: "Deska s dotykovým tlačítkem (firmware s tlačítkem) po dotyku ukáže toto rozvržení a po zadané době nebo dalším dotyku se vrátí k hlavnímu obrázku z paměti – bez Wi-Fi. Do 5 min ukáže obrazovku po dotyku znovu z paměti." }),
       field("Otočení obrazu", rot, el("div", { className: "help", textContent: "Je-li obraz na panelu vzhůru nohama, zvol „Vzhůru nohama“. Projeví se při příštím probuzení desky." })),
       field("Barvy displeje", colors, el("div", { className: "help", textContent: "Musí odpovídat displeji a firmwaru desky. Černobílý displej by červený text nezobrazil – add-on ho pošle jako černý." })),
       field("Senzor baterie v HA", el("div", { className: "withbtn" }, sensor, sug),

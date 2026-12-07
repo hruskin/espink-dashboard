@@ -133,6 +133,14 @@ BLOCK_TYPES: dict[str, dict] = {
             "red": (False, "bool"),
         },
     },
+    "rich_text": {
+        "title": "Text z entity", "size": (12, 320), "min": (4, 40),
+        "params": {
+            "entity": ("", "entity"),
+            "attribute": ("text", "text"),  # prázdné = stav entity (ten má v HA nejvýš 255 znaků)
+            "max_size": (26, ("int", 14, 44)),  # písmo se zmenšuje, dokud se text nevejde
+        },
+    },
     "template": {
         "title": "Šablona", "size": (6, 48), "min": (1, 8),
         "params": {
@@ -467,7 +475,7 @@ def needs(layout: dict) -> dict:
             add(forecasts, b["weather"])
         elif t in ("menu", "bedtime"):
             add(states, b["entity"])
-        elif t == "value":
+        elif t in ("value", "rich_text"):
             add(states, b["entity"])
         elif t == "footer":
             for it in b["items"]:

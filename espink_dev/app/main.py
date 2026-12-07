@@ -81,6 +81,7 @@ class Target:
         self.served_hash = ""     # jeho digest – liší-li se nový obsah, deska se překreslí
         self.reason_view: dict | None = None   # obsah s hysterezí (co překreslení vyvolalo, change_reasons)
         self.prewake = ""         # čekané probuzení, pro které už proběhl přepočet těsně předem
+        self.secondary: tuple[bytes, int, float] | None = None   # obrazovka po dotyku: data, Timestamp, kdy
         self.error = ""
         self.shown: dict = {}     # zaokrouhlené hodnoty v obsahu, který deska dostane (model.hnum)
         self.served_shown: dict = {}   # … a v obsahu, který má na displeji – z nich vychází hystereze
@@ -155,7 +156,7 @@ class Server:
         s = self.stats.setdefault(mac, {})
         day = now.date().isoformat()
         if s.get("day") != day:
-            s.update(day=day, wakes=0, redraws=0, unchanged=0, missed=0, reasons={})
+            s.update(day=day, wakes=0, redraws=0, unchanged=0, missed=0, touches=0, reasons={})
         prev = s.get("expect")   # co se čekalo při minulém probuzení (None = nevíme, např. první kontakt)
         if confirmed:
             s["redraws"] = s.get("redraws", 0) + 1
@@ -271,7 +272,8 @@ class Server:
         days = battery_mod.estimate(self.battery.get(mac) or {}, time.time())
         return {"battery_days": round(days) if days is not None else None,
                 "wakes_today": n("wakes"), "redraws_today": n("redraws"), "unchanged_today": n("unchanged"),
-                "missed_today": n("missed"), "last_redraw": s.get("last_redraw"), "last_missed": s.get("last_missed"),
+                "missed_today": n("missed"), "touches_today": n("touches"),
+                "last_redraw": s.get("last_redraw"), "last_missed": s.get("last_missed"),
                 "redraw_reasons": dict(sorted((s.get("reasons") or {}).items(), key=lambda x: -x[1])) if today else {},
                 "last_redraw_reason": s.get("last_reason")}
 
@@ -518,6 +520,21 @@ class Server:
                 "last_seen": now.isoformat(timespec="seconds"),
                 "sleep": sleep,
             }
+        # dotek na tlačítku desky (firmware patch 07): obrazovka po dotyku místo hlavního obsahu;
+        # deska ji ukáže button_seconds s a pak se sama (bez Wi-Fi) vrátí k uloženému hlavnímu obrázku.
+        # Stáhne-li ji znovu (timestampCheck=0, stránkovaný režim), musí dostat tentýž obrázek.
+        if system.get("wakeupReason") == "button" and t.cfg.get("button_layout") in self.layouts:
+            if check == "1":
+                t.secondary = None
+                if payload := await self.secondary_image(t, now):
+                    t.secondary = (payload, int(now.timestamp()), time.time())
+            if t.secondary and time.time() - t.secondary[2] < SECONDARY_KEEP:
+                return web.Response(body=t.secondary[0], headers={
+                    "Timestamp": str(t.secondary[1]), "PreciseSleep": str(sleep),
+                    "Screen": "secondary", "ScreenSeconds": str(t.cfg.get("button_seconds", panels_mod.BUTTON_SECONDS)),
+                    "ScreenMaxAge": str(SCREEN_MAX_AGE), "ShowNoWifiError": "0",
+                    "Content-Type": "image/png" if self.opts["image_format"] == "png" else "application/octet-stream",
+                    "Connection": "close"})
         # Na noc: poslední probuzení před dlouhým spánkem dostane noční obraz hned (ne až v dalším přepočtu)
         if not t.payload or (check == "1" and bool(self.night_at(t, now)) != t.night):
             await self.rebuild_for_device(t)
@@ -542,6 +559,23 @@ class Server:
             "Connection": "close",
         }
         return web.Response(body=t.payload, headers=headers)
+
+    async def secondary_image(self, t: Target, now: datetime) -> bytes | None:
+        """Obrazovka po dotyku: vždy čerstvá (deska čeká vzhůru), bez hystereze a mimo hlavní obsah –
+        nemění Timestamp, statistiky překreslení ani to, co má deska uložené jako hlavní obrázek."""
+        lay = self.layouts[t.cfg["button_layout"]]
+        try:
+            raw = await asyncio.wait_for(self.fetch_raw(lay, now), DEVICE_WAIT)
+            view = await asyncio.to_thread(model.build, raw, lay, t.device, now)
+            _, payload = await render.render(view, f"{now.day}. {now.month}. {now:%H:%M}", self.rotate_for(t),
+                                             self.opts["image_format"], "", t.cfg.get("colors", "bwr"))
+        except Exception as e:  # noqa: BLE001 – deska pak dostane hlavní obsah jako při běžném probuzení
+            print(f"[device] {t.cfg['name']}: obrazovka po dotyku selhala: {type(e).__name__}: {e}")
+            return None
+        s = self.stats.setdefault(t.cfg["mac"], {})
+        s["touches"] = s.get("touches", 0) + 1
+        print(f"[device] {t.cfg['name']}: dotek – obrazovka {lay['name']} ({len(payload)} B)")
+        return payload
 
     async def rebuild_for_device(self, t: Target) -> None:
         """Deska čeká vzhůru na baterii – na pomalý HA (nebo běžící přepočet) nejvýš DEVICE_WAIT s,
@@ -890,7 +924,7 @@ class Server:
     async def handle_layout_delete(self, request: web.Request) -> web.Response:
         await self.read_json(request)  # jen kvůli kontrole Content-Type (CSRF)
         cur = self.layout_arg(request)
-        users = [p["name"] for p in self.panels if cur["id"] in (p["layout"], p.get("night_layout"))]
+        users = [p["name"] for p in self.panels if cur["id"] in (p["layout"], p.get("night_layout"), p.get("button_layout"))]
         if users:
             raise bad_request(f"rozvržení používá panel {', '.join(users)} – nejdřív mu přiřaď jiné")
         if len(self.layouts) == 1:
@@ -1106,6 +1140,8 @@ MISSED_MAX = 3                           # nepřekreslení za den, než je to pr
 REFRESH_TIMEOUT_MS = 44000               # ≈45 s = vypršel limit ovladače panelu (patch 03-busy-timeout)
 PREWAKE = 25                             # s – přepočet před čekaným probuzením (deska chodí ~5 s dřív)
 LOOP_TICK = 5                            # s – jak často smyčka kontroluje, jestli se nějaká deska neblíží
+SECONDARY_KEEP = 120                     # s – jak dlouho se obrazovka po dotyku vrací při opakovaném stažení
+SCREEN_MAX_AGE = 300                     # s – obrazovku po dotyku smí deska ukázat z paměti, je-li mladší
 DEVICE_WAIT = 8                          # s – nejdéle čeká deska na přepočet obsahu
 NIGHT_SLEEP = 3 * 3600                   # spánek aspoň 3 h = noc: obraz z rozvržení Na noc
 FAIL_WINDOW, FAIL_MAX_MAC, FAIL_MAX_IP = 900, 5, 20   # chybné pokusy za 15 min → dočasné odmítání

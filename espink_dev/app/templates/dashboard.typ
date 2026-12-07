@@ -483,6 +483,25 @@
   })
 }
 
+// Text z entity (model.parse_markdown): řádky s tučným písmem a nadpisy; největší písmo
+// (od max_size dolů), se kterým se celý text vejde do bloku. Kurzíva je polotučná (Inter nemá kurzívu).
+#let rich-text(b, cw, ch) = pad(x: 16pt, top: 4pt, layout(size => {
+  if has(b.error) { return text(size: 19pt, weight: 600, txt(b.error)) }
+  let body(fs) = {
+    set par(leading: pt(calc.round(fs * 0.3)), spacing: 0pt, linebreaks: "simple")
+    for l in b.lines {
+      let (s, w) = if l.kind == "h" { (calc.round(fs * 1.25), 800) } else if l.kind == "small" { (calc.round(fs * 0.8), 500) } else { (fs, 500) }
+      if l.gap { v(pt(calc.round(fs * 0.5))) }
+      block(width: 100%, spacing: pt(calc.round(fs * 0.25)),
+        text(size: pt(s), weight: w, for r in l.runs { text(weight: if r.b { 800 } else if r.i { 600 } else { w }, txt(r.t)) }))
+    }
+  }
+  let fits(fs) = measure(block(width: size.width, body(fs))).height <= pt(ch - 6)
+  let fs = b.max_size
+  while fs > 12 and not fits(fs) { fs -= 1 }
+  body(fs)
+}))
+
 // Šablona (Jinja + HTML) – v Typstu jen její text bez značek
 #let template-block(b) = pad(x: 16pt, top: 4pt, {
   if has(b.error) { text(size: 15pt, weight: 700, fill: RED, txt(b.error)) }
@@ -492,8 +511,8 @@
 // ── Rozvržení: bloky na mřížce, čára nahoře a vlevo ─────────────────
 #for b in view.blocks {
   let (lt, ll) = (b.line_top, b.line_left)
-  let padx = (header: 32, departures: 32, agenda: 32, weather_now: 24, value: 24, text: 32, template: 32, footer: 32).at(b.type, default: 0)
-  let pady = (header: 8, departures: 8, agenda: 6, text: 8, template: 8).at(b.type, default: 0)
+  let padx = (header: 32, departures: 32, agenda: 32, weather_now: 24, value: 24, text: 32, template: 32, footer: 32, rich_text: 32).at(b.type, default: 0)
+  let pady = (header: 8, departures: 8, agenda: 6, text: 8, template: 8, rich_text: 4).at(b.type, default: 0)
   let cw = b.width - ll - padx
   let ch = b.height - lt - pady
   place(top + left, dx: pt(b.left), dy: pt(b.top), box(width: pt(b.width), height: pt(b.height), clip: true, {
@@ -509,6 +528,7 @@
       else if b.type == "value" { value(b, cw, ch) }
       else if b.type == "text" { text-block(b, cw) }
       else if b.type == "template" { template-block(b) }
+      else if b.type == "rich_text" { rich-text(b, cw, ch) }
       else if b.type == "menu" { menu(b, cw, ch) }
       else if b.type == "bedtime" { bedtime(b, cw, ch) }
     }))
